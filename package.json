@@ -1,0 +1,21 @@
+{
+  "name": "pipilot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A resumable brief-to-reviewed-plan extension for Pi",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extension.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
