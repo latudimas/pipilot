@@ -253,11 +253,10 @@ test('changing accepted research prevents synthesis on resume',async t=>{
 
 test('legacy draft runs still use their frozen prompts and revision route',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
-  const {dir,id: _id,reviewContract: _reviewContract,...state}=status(cwd,id);
+  const {dir,id: _id,reviewContract: _reviewContract,...current}=status(cwd,id);
   const oldPack=JSON.stringify({shared:'old shared',draft:'old draft',review:'old review'});
   writeFileSync(join(dir,'prompts.json'),oldPack);
-  state.stage='draft';
-  state.files['prompts.json']=createHash('sha256').update(oldPack).digest('hex');
+  const state={...current,stage:'draft',files:{...current.files,'prompts.json':createHash('sha256').update(oldPack).digest('hex')}};
   const db=new DatabaseSync(join(dir,'journal.sqlite'));
   try { db.prepare('UPDATE events SET state=? WHERE seq=1').run(JSON.stringify(state)); } finally { db.close(); }
   const stages: WorkerStage[]=[];
@@ -289,8 +288,9 @@ test('reject paths escaping the workspace or run root',t=>{
   assert.throws(()=>start(cwd,'link'),/workspace text file/);assert.throws(()=>status(cwd,'../oops'),/Invalid run ID/);
   symlinkSync(tmpdir(),join(cwd,'.pipilot'));assert.throws(()=>start(cwd,'brief.md'),/Unsafe run directory/);
 });
+const unit=plan.units[0];
 for(const [label,corrupt] of Object.entries({
-  cycle:p=>p.units[0].dependsOn.push('save'), dangling:p=>p.units[0].dependsOn.push('other'),
-  uncovered:p=>p.requirements.push({id:'R2',text:'Other'}), missingCheck:p=>p.units[0].checks=[],
-  duplicate:p=>p.units.push(p.units[0]), unknownRequirement:p=>p.units[0].requires=['Rx'],
-} satisfies Record<string, (plan: Plan) => void>))test(`reject invalid plan: ${label}`,()=>{const p=structuredClone(plan);corrupt(p);assert.throws(()=>validatePlan(p),/Invalid worker result/)});
+  cycle:{...plan,units:[{...unit,dependsOn:['save']}]}, dangling:{...plan,units:[{...unit,dependsOn:['other']}]},
+  uncovered:{...plan,requirements:[...plan.requirements,{id:'R2',text:'Other'}]}, missingCheck:{...plan,units:[{...unit,checks:[]}]},
+  duplicate:{...plan,units:[unit,unit]}, unknownRequirement:{...plan,units:[{...unit,requires:['Rx']}]},
+} satisfies Record<string, Plan>))test(`reject invalid plan: ${label}`,()=>assert.throws(()=>validatePlan(corrupt),/Invalid worker result/));

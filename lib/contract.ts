@@ -1,176 +1,183 @@
 import * as Effect from 'effect/Effect';
+import * as Predicate from 'effect/Predicate';
 import * as Schema from 'effect/Schema';
-import { attempt } from './effect.ts';
+import { InvalidWorkerResult } from './errors.ts';
 
-export interface Requirement { id: string; text: string }
-export interface PlanUnit { id: string; summary: string; requires: string[]; dependsOn: string[]; checks: string[] }
-export interface Plan { requirements: Requirement[]; units: PlanUnit[] }
-export interface Question { id: string; question: string; scope: string }
-export interface Finding {
-  text: string;
-  citations: { path: string; quote: string }[];
-  assumptions: string[];
-  gaps: string[];
-}
-export interface IntakeReply { requirements: Requirement[]; questions: Question[] }
-export interface ExploreReply { findings: Finding[] }
-export interface CrossCheckReply { verdict: 'accept' | 'revise' | 'blocked'; notes: string }
-export interface DesignReply { design: string; plan: Plan }
-export type ReviewReply =
-  | { verdict: 'approve' | 'revise' | 'revise_design'; report: string }
-  | { verdict: 'blocked'; report: string; questions?: Question[]; missingPaths?: string[] }
-  | { verdict: 'revise_evidence'; report: string; questions: Question[]; missingPaths: string[] };
-
-const workerStages = ['intake', 'explore', 'cross_check', 'synthesize', 'draft', 'review'] as const;
-export type WorkerStage = (typeof workerStages)[number];
-export type StageResult =
-  | { stage: 'blocked'; result: { blocked: string } }
-  | { stage: 'intake'; result: IntakeReply }
-  | { stage: 'explore'; result: ExploreReply }
-  | { stage: 'cross_check'; result: CrossCheckReply }
-  | { stage: 'synthesize' | 'draft'; result: DesignReply }
-  | { stage: 'review'; result: ReviewReply };
-
-function oneOf<T>(options: readonly T[], value: unknown): value is T {
-  return options.some(option => option === value);
-}
-export const isWorkerStage = (stage: unknown): stage is WorkerStage => oneOf(workerStages, stage);
-
-function demand(ok: unknown, message: string): asserts ok {
-  if (!ok) throw new Error(`Invalid worker result: ${message}`);
-}
-export function nonempty(value: unknown): value is string { return typeof value === 'string' && value.trim().length > 0; }
-const identifier = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value);
-const isArray = (value: unknown): value is unknown[] => Array.isArray(value);
-function strings(xs: unknown, pred: (value: unknown) => boolean, min = 1): xs is string[] {
-  return isArray(xs) && xs.length >= min && xs.every(item => typeof item === 'string' && pred(item)) && new Set(xs).size === xs.length;
-}
 export const MAX_QUESTIONS = 8, MAX_FINDINGS = 4;
-const boundedText = (value: unknown, bytes: number): value is string => nonempty(value) && Buffer.byteLength(value) <= bytes;
+const MAX_REPLY_BYTES = 256 * 1024, MAX_EXPLORATION_BYTES = 16 * 1024, MAX_MISSING_PATHS = 8, MAX_PLAN_ENTRIES = 200;
 
-type Fields = Record<string, unknown>;
-const fields = (value: unknown): Fields => value !== null && typeof value === 'object' ? value as Fields : {};
-const identified = (row: Fields): row is Fields & { id: string } => identifier(row.id);
-function entries(value: unknown, label: string, max: number, min = 1) {
-  demand(isArray(value) && value.length >= min && value.length <= max, `${label} must contain ${min}–${max} entries`);
-  const rows = value.map(fields);
-  demand(rows.every(identified) && new Set(rows.map(row => row.id)).size === rows.length, `duplicate or invalid ${label} IDs`);
-  return rows;
-}
-function questionsOf(value: unknown): Question[] {
-  const questions = entries(value, 'questions', MAX_QUESTIONS, 0).map(({ id, question, scope }) => {
-    demand(nonempty(question) && nonempty(scope), `missing question or scope for ${id}`);
-    return { id, question, scope };
-  });
-  demand(strings(questions.map(q => q.question.trim().replace(/\s+/g, ' ').toLowerCase()), nonempty, 0), 'duplicate questions');
-  return questions;
-}
-const evidencePath = (path: unknown) => boundedText(path, 512) && !/[\\:\x00-\x1f\x7f]/.test(path)
-  && path.split('/').every(part => part && part !== '.' && part !== '..');
+export const WorkerStage = Schema.Literals(['intake', 'explore', 'cross_check', 'synthesize', 'draft', 'review']);
+export type WorkerStage = typeof WorkerStage.Type;
+export const isWorkerStage = Schema.is(WorkerStage);
 
-function requirements(value: unknown): Requirement[] {
-  return entries(value, 'requirements', 200).map(({ id, text }) => {
-    demand(nonempty(text), `missing text for ${id}`);
-    return { id, text };
-  });
-}
-export function validatePlan(plan: unknown): asserts plan is Plan {
-  const data = fields(plan);
-  const req = new Set(requirements(data.requirements).map(r => r.id));
-  const rows = entries(data.units, 'units', 200);
-  const unitIds = new Set(rows.map(u => u.id));
-  const covered = new Set<string>();
-  const dependencies = new Map<string, string[]>();
-  for (const u of rows) {
-    demand(nonempty(u.summary) && strings(u.checks, nonempty), `missing summary or checks for ${u.id}`);
-    demand(strings(u.requires, id => typeof id === 'string' && req.has(id)), `invalid requirements for ${u.id}`);
-    demand(strings(u.dependsOn, id => typeof id === 'string' && unitIds.has(id), 0), `invalid dependencies for ${u.id}`);
-    u.requires.forEach(id => covered.add(id));
-    dependencies.set(u.id, u.dependsOn);
-  }
-  demand(covered.size === req.size, 'uncovered requirement');
+export const Text = Schema.String.check(Schema.makeFilter(value => value.trim().length > 0 || 'expected nonempty text'));
+const boundedText = (bytes: number) =>
+  Text.check(Schema.makeFilter(value => Buffer.byteLength(value) <= bytes || `expected at most ${bytes} bytes`));
+const Identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/));
+const uniqueIds = <Row extends { readonly id: string }>() =>
+  Schema.makeFilter<ReadonlyArray<Row>>(rows => new Set(rows.map(row => row.id)).size === rows.length || 'expected unique IDs');
+const UniqueTexts = Schema.Array(Text).check(Schema.isUnique());
+
+export const Requirement = Schema.Struct({ id: Identifier, text: Text });
+export type Requirement = typeof Requirement.Type;
+const Requirements = Schema.Array(Requirement)
+  .check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PLAN_ENTRIES), uniqueIds<Requirement>());
+
+export const Question = Schema.Struct({ id: Identifier, question: Text, scope: Text });
+export type Question = typeof Question.Type;
+const normalizedQuestion = (question: Question) => question.question.trim().replace(/\s+/g, ' ').toLowerCase();
+const Questions = Schema.Array(Question).check(
+  Schema.isMaxLength(MAX_QUESTIONS),
+  uniqueIds<Question>(),
+  Schema.makeFilter(questions => new Set(questions.map(normalizedQuestion)).size === questions.length || 'expected unique questions'),
+);
+
+const PlanUnit = Schema.Struct({
+  id: Identifier,
+  summary: Text,
+  requires: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isUnique()),
+  dependsOn: Schema.Array(Schema.String).check(Schema.isUnique()),
+  checks: UniqueTexts.check(Schema.isMinLength(1)),
+});
+export type PlanUnit = typeof PlanUnit.Type;
+
+function dependencyCycle(units: ReadonlyArray<PlanUnit>) {
+  const dependencies = new Map(units.map(unit => [unit.id, unit.dependsOn]));
   const active = new Set<string>(), done = new Set<string>();
-  function visit(id: string) {
-    demand(!active.has(id), `dependency cycle at ${id}`);
-    if (done.has(id)) return;
+  const visit = (id: string): string | undefined => {
+    if (active.has(id)) return id;
+    if (done.has(id)) return undefined;
     active.add(id);
-    dependencies.get(id)?.forEach(visit);
+    for (const dependency of dependencies.get(id) ?? []) {
+      const cycle = visit(dependency);
+      if (cycle) return cycle;
+    }
     active.delete(id);
     done.add(id);
+    return undefined;
+  };
+  for (const id of dependencies.keys()) {
+    const cycle = visit(id);
+    if (cycle) return cycle;
   }
-  for (const id of unitIds) visit(id);
-}
-function readFinding(value: unknown): Finding {
-  const { text, citations, assumptions, gaps } = fields(value);
-  demand(nonempty(text), 'missing finding text');
-  demand(isArray(citations), 'invalid finding citations');
-  const quotes = citations.map(value => {
-    const { path, quote } = fields(value);
-    demand(nonempty(path) && nonempty(quote), 'invalid finding citations');
-    return { path, quote };
-  });
-  demand(strings(assumptions, nonempty, 0) && strings(gaps, nonempty, 0), 'invalid finding assumptions or gaps');
-  return { text, citations: quotes, assumptions, gaps };
-}
-function reviewOf(data: Fields, legacyReview: boolean): ReviewReply {
-  const { verdict, report } = data;
-  const verdicts = legacyReview ? ['approve', 'revise', 'blocked'] as const : ['approve', 'revise_design', 'revise_evidence', 'blocked'] as const;
-  demand(oneOf(verdicts, verdict) && nonempty(report), 'invalid review verdict or report');
-  if (!legacyReview && (verdict === 'revise_evidence' || verdict === 'blocked')) {
-    const questions = data.questions === undefined ? [] : questionsOf(data.questions);
-    const missingPaths = data.missingPaths === undefined ? [] : data.missingPaths;
-    demand(strings(missingPaths, evidencePath, 0) && missingPaths.length <= 8, 'missingPaths must contain at most 8 unique workspace-relative paths');
-    demand(verdict !== 'revise_evidence' || questions.length || missingPaths.length, 'evidence revision requires questions or missingPaths');
-    return { verdict, report, questions, missingPaths };
-  }
-  demand(legacyReview || (data.questions === undefined && data.missingPaths === undefined), 'unexpected review evidence payload');
-  demand(verdict !== 'revise_evidence', 'invalid review verdict or report');
-  return { verdict, report };
+  return undefined;
 }
 
-const decodeJsonReply = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-
-function validateStageResult(decoded: unknown, bytes: number, stage: WorkerStage, legacyReview: boolean): StageResult {
-  const data = fields(decoded);
-  if (nonempty(data.blocked) && (stage !== 'review' || data.verdict === undefined)) {
-    return stage === 'review' ? { stage, result: { verdict: 'blocked', report: data.blocked } } : { stage: 'blocked', result: { blocked: data.blocked } };
+function planGraphIssue(plan: { readonly requirements: ReadonlyArray<Requirement>; readonly units: ReadonlyArray<PlanUnit> }) {
+  const requirementIds = new Set(plan.requirements.map(requirement => requirement.id));
+  const unitIds = new Set(plan.units.map(unit => unit.id));
+  for (const unit of plan.units) {
+    const unknownRequirement = unit.requires.find(id => !requirementIds.has(id));
+    if (unknownRequirement !== undefined) return `unit ${unit.id} requires unknown requirement ${unknownRequirement}`;
+    const unknownUnit = unit.dependsOn.find(id => !unitIds.has(id));
+    if (unknownUnit !== undefined) return `unit ${unit.id} depends on unknown unit ${unknownUnit}`;
   }
-  if (stage === 'intake') return { stage, result: { requirements: requirements(data.requirements), questions: questionsOf(data.questions) } };
-  if (stage === 'explore') {
-    demand(bytes <= 16 * 1024, 'oversized exploration');
-    const { findings } = data;
-    demand(isArray(findings) && findings.length >= 1 && findings.length <= MAX_FINDINGS, `findings must contain 1–${MAX_FINDINGS} entries`);
-    return { stage, result: { findings: findings.map(readFinding) } };
-  }
-  if (stage === 'cross_check') {
-    const { verdict, notes } = data;
-    demand(oneOf(['accept', 'revise', 'blocked'] as const, verdict) && boundedText(notes, 2048), 'invalid cross-check verdict or notes');
-    return { stage, result: { verdict, notes } };
-  }
-  if (stage === 'review') return { stage, result: reviewOf(data, legacyReview) };
-  demand(stage === 'synthesize' || stage === 'draft', `unrecognized stage: ${stage}`);
-  const { design, plan } = data;
-  demand(nonempty(design), 'missing design');
-  validatePlan(plan);
-  return { stage, result: { design, plan } };
+  const covered = new Set(plan.units.flatMap(unit => unit.requires));
+  const uncovered = plan.requirements.find(requirement => !covered.has(requirement.id));
+  if (uncovered) return `uncovered requirement ${uncovered.id}`;
+  const cycle = dependencyCycle(plan.units);
+  return cycle === undefined || `dependency cycle at ${cycle}`;
 }
 
-export function parseStageResultEffect(text: unknown, stage: WorkerStage, { legacyReview = false } = {}): Effect.Effect<StageResult, Error> {
-  return Effect.gen(function* () {
-    if (typeof text !== 'string' || Buffer.byteLength(text) > 256 * 1024) {
-      return yield* Effect.fail(new Error('Invalid worker result: missing or oversized response'));
-    }
-    const decoded = yield* decodeJsonReply(text).pipe(
-      Effect.mapError(cause => new Error('Invalid worker result: malformed JSON', { cause })),
-    );
-    return yield* attempt(() => validateStageResult(decoded, stage === 'explore' ? Buffer.byteLength(text) : 0, stage, legacyReview));
-  });
+export const Plan = Schema.Struct({
+  requirements: Requirements,
+  units: Schema.Array(PlanUnit).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PLAN_ENTRIES), uniqueIds<PlanUnit>()),
+}).check(Schema.makeFilter(planGraphIssue));
+export type Plan = typeof Plan.Type;
+
+const Citation = Schema.Struct({ path: Text, quote: Text });
+export const Finding = Schema.Struct({ text: Text, citations: Schema.Array(Citation), assumptions: UniqueTexts, gaps: UniqueTexts });
+export type Finding = typeof Finding.Type;
+export const AcceptedFinding = Schema.Struct({ ...Finding.fields, notes: Schema.String });
+export type AcceptedFinding = typeof AcceptedFinding.Type;
+
+export const IntakeReply = Schema.Struct({ requirements: Requirements, questions: Questions });
+export type IntakeReply = typeof IntakeReply.Type;
+
+export const ExploreReply = Schema.Struct({
+  findings: Schema.Array(Finding).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_FINDINGS)),
+});
+export type ExploreReply = typeof ExploreReply.Type;
+
+export const CrossCheckReply = Schema.Struct({ verdict: Schema.Literals(['accept', 'revise', 'blocked']), notes: boundedText(2048) });
+export type CrossCheckReply = typeof CrossCheckReply.Type;
+
+export const DesignReply = Schema.Struct({ design: Text, plan: Plan });
+export type DesignReply = typeof DesignReply.Type;
+
+const EvidencePath = boundedText(512).check(Schema.makeFilter(path =>
+  (!/[\\:\x00-\x1f\x7f]/.test(path) && path.split('/').every(part => part !== '' && part !== '.' && part !== '..'))
+  || 'expected a workspace-relative path'));
+const MissingPaths = Schema.Array(EvidencePath).check(Schema.isUnique(), Schema.isMaxLength(MAX_MISSING_PATHS));
+const Absent = Schema.optionalKey(Schema.Never);
+const EvidenceRequest = { report: Text, questions: Schema.optionalKey(Questions), missingPaths: Schema.optionalKey(MissingPaths) };
+
+const CurrentReviewReply = Schema.Union([
+  Schema.Struct({ verdict: Schema.Literals(['approve', 'revise_design']), report: Text, questions: Absent, missingPaths: Absent }),
+  Schema.Struct({ verdict: Schema.Literal('blocked'), ...EvidenceRequest }),
+  Schema.Struct({ verdict: Schema.Literal('revise_evidence'), ...EvidenceRequest }).check(Schema.makeFilter(reply =>
+    Boolean(reply.questions?.length || reply.missingPaths?.length) || 'evidence revision requires questions or missingPaths')),
+]);
+const LegacyReviewReply = Schema.Struct({ verdict: Schema.Literals(['approve', 'revise', 'blocked']), report: Text });
+export type ReviewReply = typeof CurrentReviewReply.Type | typeof LegacyReviewReply.Type;
+
+const BlockedReply = Schema.Struct({ blocked: Text });
+const isBlockedReply = Schema.is(BlockedReply);
+
+export type StageResult =
+  | { readonly stage: 'blocked'; readonly result: { readonly blocked: string } }
+  | { readonly stage: 'intake'; readonly result: IntakeReply }
+  | { readonly stage: 'explore'; readonly result: ExploreReply }
+  | { readonly stage: 'cross_check'; readonly result: CrossCheckReply }
+  | { readonly stage: 'synthesize' | 'draft'; readonly result: DesignReply }
+  | { readonly stage: 'review'; readonly result: ReviewReply };
+
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeIntake = Schema.decodeUnknownEffect(IntakeReply);
+const decodeExplore = Schema.decodeUnknownEffect(ExploreReply);
+const decodeCrossCheck = Schema.decodeUnknownEffect(CrossCheckReply);
+const decodeDesign = Schema.decodeUnknownEffect(DesignReply);
+const decodeReview = Schema.decodeUnknownEffect(CurrentReviewReply);
+const decodeLegacyReview = Schema.decodeUnknownEffect(LegacyReviewReply);
+const decodePlan = Schema.decodeUnknownEffect(Plan);
+const asWorkerResult = Effect.mapError((error: Schema.SchemaError) => InvalidWorkerResult.because(error.message));
+
+export interface ParseOptions { readonly legacyReview?: boolean }
+
+export const parseStageResultEffect = Effect.fn('parseStageResult')(function* (
+  text: unknown,
+  stage: WorkerStage,
+  { legacyReview = false }: ParseOptions = {},
+): Effect.fn.Return<StageResult, InvalidWorkerResult> {
+  if (!Predicate.isString(text) || Buffer.byteLength(text) > MAX_REPLY_BYTES) {
+    return yield* InvalidWorkerResult.because('missing or oversized response');
+  }
+  const decoded = yield* decodeJson(text).pipe(Effect.mapError(() => InvalidWorkerResult.because('malformed JSON')));
+  if (isBlockedReply(decoded) && (stage !== 'review' || !Predicate.hasProperty(decoded, 'verdict'))) {
+    return stage === 'review'
+      ? { stage, result: { verdict: 'blocked', report: decoded.blocked } }
+      : { stage: 'blocked', result: { blocked: decoded.blocked } };
+  }
+  switch (stage) {
+    case 'intake':
+      return { stage, result: yield* asWorkerResult(decodeIntake(decoded)) };
+    case 'explore':
+      if (Buffer.byteLength(text) > MAX_EXPLORATION_BYTES) return yield* InvalidWorkerResult.because('oversized exploration');
+      return { stage, result: yield* asWorkerResult(decodeExplore(decoded)) };
+    case 'cross_check':
+      return { stage, result: yield* asWorkerResult(decodeCrossCheck(decoded)) };
+    case 'synthesize':
+    case 'draft':
+      return { stage, result: yield* asWorkerResult(decodeDesign(decoded)) };
+    case 'review':
+      return { stage, result: legacyReview ? yield* asWorkerResult(decodeLegacyReview(decoded)) : yield* asWorkerResult(decodeReview(decoded)) };
+  }
+});
+
+export function parseReply(text: unknown, stage: WorkerStage, options?: ParseOptions): StageResult['result'] {
+  return Effect.runSync(parseStageResultEffect(text, stage, options)).result;
 }
 
-export function parseStageResult(text: unknown, stage: WorkerStage, options?: { legacyReview?: boolean }): StageResult {
-  return Effect.runSync(parseStageResultEffect(text, stage, options));
-}
-
-export function parseReply(text: unknown, stage: WorkerStage, options?: { legacyReview?: boolean }): StageResult['result'] {
-  return parseStageResult(text, stage, options).result;
+export function validatePlan(plan: unknown): asserts plan is Plan {
+  Effect.runSync(asWorkerResult(decodePlan(plan)));
 }
