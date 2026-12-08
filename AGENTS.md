@@ -11,6 +11,10 @@ PiPilot is a design-only extension for Pi. It turns a brief and explicitly provi
 - Keep the extension runnable as native, erasable TypeScript without a build step. Do not add `scripts/`, `vendor/`, or custom check tooling. On the Effect branch, import the pinned npm dependency directly instead of bundling it.
 - Keep changes scoped. Update tests and user-facing docs when behavior changes.
 
+## Effect reference
+
+PiPilot pins `effect` 4.2.1. Before writing Effect code, read `node_modules/effect/AGENTS.md`, the Effect guide that ships with the installed version. For examples and API details, read `node_modules/effect/ai-docs/` and `node_modules/effect/src/` directly. Search tools skip `node_modules` by default, so open these paths explicitly. Prefer them over web results, other copies of Effect, or Effect 3 patterns. Treat them as read-only, and import from `effect` as usual. Run `npm ci` first if they are missing.
+
 ## Where to work
 
 - `extension.ts`: `/pipilot` commands and Pi integration.
