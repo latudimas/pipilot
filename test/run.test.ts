@@ -125,7 +125,7 @@ test('cancelling an in-flight review aborts the worker, releases the writer lock
     calls.push(stage);
     return happyPath(stage);
   });
-  pending.resolve(review('blocked')); // A late settlement from the cancelled worker must have no effect.
+  pending.resolve(review('blocked'));
   await Promise.resolve();
   assert.deepEqual(calls, ['review']);
   assert.equal(resumed.stage, 'ready');

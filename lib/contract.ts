@@ -130,7 +130,6 @@ function reviewOf(data: Fields, legacyReview: boolean): ReviewReply {
 
 const decodeJsonReply = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
-// These checks depend on the stage and the relationships among values, not just JSON shape.
 function validateStageResult(decoded: unknown, bytes: number, stage: WorkerStage, legacyReview: boolean): StageResult {
   const data = fields(decoded);
   if (nonempty(data.blocked) && (stage !== 'review' || data.verdict === undefined)) {

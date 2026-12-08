@@ -76,7 +76,6 @@ function directory(root: string, name: string) {
 }
 const directoryDigest = (entries: DirectoryEntry[]) => hash(JSON.stringify(entries));
 
-// Keys are controller-generated, never taken from a worker's claims or citations.
 export function changedObservationEffect(root: string, observations: ObservationDigests = {}) {
   return Effect.gen(function* () {
     for (const [key, digest] of Object.entries(observations)) {
@@ -84,7 +83,6 @@ export function changedObservationEffect(root: string, observations: Observation
       const current = yield* Effect.result(attempt(() => repoPath(name)).pipe(
         Effect.flatMap(path => kind === 'file' ? Effect.map(file(root, path), hash) : Effect.map(directory(root, path), directoryDigest)),
       ));
-      // Missing, moved, unreadable, or no longer safe observations are stale.
       if (Result.isFailure(current) || current.success !== digest) return name;
     }
   });

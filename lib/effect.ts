@@ -6,7 +6,6 @@ function asError(cause: unknown): Error {
   return new Error(String(message), { cause });
 }
 
-// Keep thrown Node, Pi and validation errors in Effect's recoverable error channel.
 export const attempt = <A>(run: () => A): Effect.Effect<A, Error> => Effect.try({ try: run, catch: asError });
 export const attemptPromise = <A>(run: (signal: AbortSignal) => PromiseLike<A>): Effect.Effect<A, Error> =>
   Effect.tryPromise({ try: run, catch: asError });

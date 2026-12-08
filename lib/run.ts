@@ -72,7 +72,6 @@ function inside(root: string, file: string) {
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
 function safeDir(dir: string, create = false): string {
-  // Do not follow an existing symlink before creating any children.
   if (create && !existsSync(dir)) { safeDir(dirname(dir)); mkdirSync(dir, { mode: 0o700 }); }
   if (realpathSync(dir) !== dir || !statSync(dir).isDirectory()) throw new Error(`Unsafe run directory: ${dir}`);
   return dir;
@@ -112,7 +111,6 @@ function withDatabase<A, E, R>(dir: string, readOnly: boolean, use: (db: Databas
 function record(db: DatabaseSync, event: string, state: JournalState) {
   db.prepare('INSERT INTO events(at,event,state) VALUES (?,?,?)').run(new Date().toISOString(), event, JSON.stringify(state));
 }
-// Journal rows and hash-checked artifacts were written by the controller, not by workers.
 function readStored<T>(text: string): T {
   const decoded: unknown = JSON.parse(text);
   return decoded as T;
@@ -241,13 +239,11 @@ function stageInput(stage: WorkerStage, state: JournalState, contents: Artifacts
   const previous = revision > 1
     ? { previous: { ...artifacts(contents, revision - 1), feedback: contents[`r${revision - 1}/REVIEW.md`] } }
     : {};
-  // In-progress runs created before intake can still resume with their frozen prompts.
   if (stage === 'draft') return { ...snapshot, ...previous };
   const { requirements } = readArtifact<IntakeReply>(contents, 'intake.json');
   const tasks = researchTasks(state, contents);
   if (stage === 'synthesize') {
     const research = tasks.map((_, i) => readArtifact<AcceptedResearch>(contents, acceptedPath(i)));
-    // The zero-question path uses intake's determination that the supplied snapshot is sufficient.
     return { brief: snapshot.brief, requirements, research, ...(!tasks.length && { evidence: snapshot.evidence }), ...previous };
   }
   const cursor = researchCursor(state);
@@ -307,7 +303,6 @@ function applyReply(dir: string, state: JournalState, contents: Artifacts, stage
     const tasks = researchTasks(state, contents);
     const questionId = tasks[current.question].question.id;
     const path = checkPath(current, current.finding);
-    // A blocker is not a completed check; leave this slot free for a later attempt.
     if (result.verdict !== 'blocked') saveJson(path, result);
     if (result.verdict === 'blocked') {
       block(`${questionId}: ${result.notes}`, {});
@@ -382,7 +377,6 @@ function lock(db: DatabaseSync) {
 }
 
 function inTransaction<A, E, R>(db: DatabaseSync, use: Effect.Effect<A, E, R>) {
-  // The writer lock spans one worker stage. An interrupted fiber releases it without committing.
   return Effect.acquireUseRelease(attempt(() => lock(db)), () => use, () => attempt(() => {
     if (db.isTransaction) db.exec('ROLLBACK');
   }));
@@ -408,7 +402,6 @@ function supplement(db: DatabaseSync, root: string, dir: string, paths: string[]
       const files = { ...state.files, [inputSnapshot]: atomic(dir, inputSnapshot, json({ ...snapshot, evidence })) };
       let reopened: Partial<JournalState> & { stage: WorkerStage } = { stage: recovery.stage };
       if (['synthesize', 'review'].includes(recovery.stage)) {
-        // Research the supplement before any new design. Legacy draft runs keep their frozen workflow.
         reopened = Object.hasOwn(files, 'intake.json') ? reopenResearch(state, checked.contents, recovery) : { stage: 'draft' };
         if (recovery.stage === 'review') reopened.revision = state.revision + 1;
         if (recovery.evidenceRevision) reopened.evidenceRevisions = (state.evidenceRevisions ?? 0) + 1;
@@ -457,7 +450,6 @@ function step(db: DatabaseSync, root: string, dir: string, worker: Worker, obser
     if (!isWorkerStage(stage)) return yield* Effect.fail(new Error(`Unrecognized stage: ${stage}`));
     const request = yield* attempt(() => prepareWorker(stage, root, state, contents, observe));
 
-    // Catch provider and validation errors, but don't count interruption as a failed attempt.
     const reply = yield* Effect.result(workerReply(worker, request, state, contents));
     if (Result.isFailure(reply)) {
       yield* attempt(() => {
@@ -468,7 +460,6 @@ function step(db: DatabaseSync, root: string, dir: string, worker: Worker, obser
       });
       return false;
     }
-    // A valid verdict cannot bless evidence changed while the worker was active.
     const changed = yield* changedObservationEffect(root, state.observations);
     return yield* attempt(() => {
       if (changed) {
@@ -486,7 +477,7 @@ export function advanceEffect(cwd: string, id: string, worker: Worker, observe?:
     const { root, dir } = yield* workspaceRun(cwd, id);
     yield* withDatabase(dir, false, db => Effect.gen(function* () {
       if (evidencePaths.length) yield* supplement(db, root, dir, evidencePaths);
-      while (yield* step(db, root, dir, worker, observe)) { /* run the next eligible stage */ }
+      while (yield* step(db, root, dir, worker, observe)) {}
     }));
     return yield* statusEffect(cwd, id);
   });

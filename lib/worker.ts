@@ -40,7 +40,6 @@ function openSession(ctx: ExtensionCommandContext, system: string, inspection: I
       },
     }),
   ];
-  // No discovery of extensions, MCP servers, skills, prompt templates, or unpinned context files.
   const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
   const resourceLoader: ResourceLoader = {
     getExtensions: () => extensions,
