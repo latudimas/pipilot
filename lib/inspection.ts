@@ -30,7 +30,7 @@ const SearchQuery = Text.check(
   Schema.makeFilter(query => !/[\r\n]/.test(query) || 'expected a single line'),
 );
 const isRepoPathInput = Schema.is(RepoPathInput);
-const isSearchQuery = Schema.is(SearchQuery);
+export const isSearchQuery = Schema.is(SearchQuery);
 
 const refuse = (message: string) => new InspectionRefused({ message });
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
@@ -38,14 +38,14 @@ const visible = (name: string) => !name.startsWith('.') && !/[\x00-\x1f\x7f\\:]/
 const directoryDigest = (entries: ReadonlyArray<DirectoryEntry>) => hash(JSON.stringify(entries));
 const byName = (left: DirectoryEntry, right: DirectoryEntry) => left.name < right.name ? -1 : Number(left.name !== right.name);
 
-const repoPath = Effect.fnUntraced(function* (name: unknown): Effect.fn.Return<string, InspectionRefused> {
+export const repoPath = Effect.fnUntraced(function* (name: unknown): Effect.fn.Return<string, InspectionRefused> {
   if (!isRepoPathInput(name)) return yield* refuse('Expected a workspace-relative path');
   const parts = name.split('/').filter(part => part && part !== '.');
   if (parts.some(part => !visible(part))) return yield* refuse('Hidden paths and parent traversal are not inspectable');
   return parts.join('/') || '.';
 });
 
-const locate = Effect.fnUntraced(function* (root: string, name: string, kind: PathKind): Effect.fn.Return<string, InspectionRefused> {
+export const locate = Effect.fnUntraced(function* (root: string, name: string, kind: PathKind): Effect.fn.Return<string, InspectionRefused> {
   const path = resolve(root, name);
   const rel = relative(root, path);
   if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return yield* refuse('Path is outside the workspace');
@@ -62,18 +62,18 @@ export const inspectionScopeEffect = Effect.fnUntraced(function* (root: string, 
   return scope;
 });
 
-const readBounded = Effect.fnUntraced(function* (fd: number): Effect.fn.Return<Buffer, InspectionRefused | StorageFailed> {
-  const tooLarge = refuse('Expected a regular text file ≤64 KiB');
+const readBounded = Effect.fnUntraced(function* (fd: number, limit: number): Effect.fn.Return<Buffer, InspectionRefused | StorageFailed> {
+  const tooLarge = refuse(`Expected a regular text file ≤${limit / 1024} KiB`);
   const stat = yield* storage(() => fstatSync(fd));
-  if (!stat.isFile() || stat.size > FILE_LIMIT) return yield* tooLarge;
-  const data = Buffer.alloc(FILE_LIMIT + 1);
+  if (!stat.isFile() || stat.size > limit) return yield* tooLarge;
+  const data = Buffer.alloc(limit + 1);
   let size = 0;
   while (size < data.length) {
     const read = yield* storage(() => readSync(fd, data, size, data.length - size, null));
     if (!read) break;
     size += read;
   }
-  if (size > FILE_LIMIT) return yield* tooLarge;
+  if (size > limit) return yield* tooLarge;
   return data.subarray(0, size);
 });
 
@@ -90,13 +90,13 @@ const readEntries = Effect.fnUntraced(function* (dir: Dir): Effect.fn.Return<Dir
   return entries.sort(byName);
 });
 
-const fileBytes = (root: string, name: string) => Effect.acquireUseRelease(
+export const fileBytes = (root: string, name: string, limit = FILE_LIMIT) => Effect.acquireUseRelease(
   Effect.flatMap(locate(root, name, 'file'), path => storage(() => openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK))),
-  readBounded,
+  fd => readBounded(fd, limit),
   fd => Effect.ignore(storage(() => closeSync(fd))),
 );
 
-const directoryEntries = (root: string, name: string) => Effect.acquireUseRelease(
+export const directoryEntries = (root: string, name: string) => Effect.acquireUseRelease(
   Effect.flatMap(locate(root, name, 'directory'), path => storage(() => opendirSync(path))),
   readEntries,
   dir => Effect.ignore(storage(() => dir.closeSync())),
@@ -106,6 +106,24 @@ const currentDigest = Effect.fnUntraced(function* (root: string, key: string) {
   const colon = key.indexOf(':'), kind = key.slice(0, colon), path = yield* repoPath(key.slice(colon + 1));
   return kind === 'file' ? hash(yield* fileBytes(root, path)) : directoryDigest(yield* directoryEntries(root, path));
 });
+
+export function findMatches(text: string, query: string) {
+  const matches: { line: number; excerpt: string }[] = [];
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    const offset = line.indexOf(query);
+    if (offset < 0) continue;
+    if (matches.length === SEARCH_MATCH_LIMIT) return { matches, truncated: true };
+    const start = Math.max(0, offset - SEARCH_EXCERPT_LEAD);
+    matches.push({ line: index + 1, excerpt: line.slice(start, start + SEARCH_EXCERPT_LENGTH) });
+  }
+  return { matches, truncated: false };
+}
+
+export const decodeText = (data: Buffer) => {
+  const notText = refuse('Expected a UTF-8 text file');
+  if (data.includes(0)) return Effect.fail(notText);
+  return Effect.try({ try: () => new TextDecoder('utf-8', { fatal: true }).decode(data), catch: () => notText });
+};
 
 export const changedObservationEffect = Effect.fnUntraced(function* (root: string, observations: ObservationDigests = {}) {
   for (const [key, digest] of Object.entries(observations)) {
@@ -143,9 +161,7 @@ export function createInspection(root: string, scope: string, accepted: Observat
   });
   const readText = Effect.fnUntraced(function* (path: string) {
     const data = yield* fileBytes(root, path);
-    const notText = refuse('Expected a UTF-8 text file');
-    if (data.includes(0)) return yield* notText;
-    const text = yield* Effect.try({ try: () => new TextDecoder('utf-8', { fatal: true }).decode(data), catch: () => notText });
+    const text = yield* decodeText(data);
     yield* remember('file', path, hash(data), data.length);
     return text;
   });
@@ -163,16 +179,7 @@ export function createInspection(root: string, scope: string, accepted: Observat
   const searchText = Effect.fn('inspection.searchText')(function* (name: string, query: string) {
     const path = yield* checkedPath(name);
     if (!isSearchQuery(query)) return yield* refuse('Expected a nonempty literal query (≤256 characters) on one line');
-    const lines = (yield* readText(path)).split(/\r?\n/);
-    const matches: { line: number; excerpt: string }[] = [];
-    for (const [index, line] of lines.entries()) {
-      const offset = line.indexOf(query);
-      if (offset < 0) continue;
-      if (matches.length === SEARCH_MATCH_LIMIT) return { path, matches, truncated: true };
-      const start = Math.max(0, offset - SEARCH_EXCERPT_LEAD);
-      matches.push({ line: index + 1, excerpt: line.slice(start, start + SEARCH_EXCERPT_LENGTH) });
-    }
-    return { path, matches, truncated: false };
+    return { path, ...findMatches(yield* readText(path), query) };
   });
 
   const tools: Inspection = {

@@ -179,6 +179,19 @@ export type ExploreReply = typeof ExploreReply.Type;
 export const CrossCheckReply = Schema.Struct({ verdict: Schema.Literals(['accept', 'revise', 'blocked']), notes: boundedText(2048) });
 export type CrossCheckReply = typeof CrossCheckReply.Type;
 
+export const COMMIT_SUBJECT_LIMIT = 72;
+const CommitMessage = boundedText(4096).check(Schema.makeFilter(message => {
+  const subject = message.split('\n')[0]?.trim() ?? '';
+  return (subject.length > 0 && subject.length <= COMMIT_SUBJECT_LIMIT) || `expected a commit subject line of 1–${COMMIT_SUBJECT_LIMIT} characters`;
+}));
+export const ImplementReply = Schema.Struct({
+  outcome: Schema.Literals(['changed', 'unchanged']),
+  summary: boundedText(8192),
+  commitMessage: CommitMessage,
+});
+export type ImplementReply = typeof ImplementReply.Type;
+const decodeImplement = Schema.decodeUnknownEffect(ImplementReply);
+
 export const DesignReply = Schema.Struct({ design: Text, plan: Plan });
 export const LegacyDesignReply = Schema.Struct({ design: Text, plan: LegacyPlan });
 export type DesignReply = typeof DesignReply.Type | typeof LegacyDesignReply.Type;
@@ -250,6 +263,17 @@ export const parseStageResultEffect = Effect.fn('parseStageResult')(function* (
     case 'review':
       return { stage, result: legacyReview ? yield* asWorkerResult(decodeLegacyReview(decoded)) : yield* asWorkerResult(decodeReview(decoded)) };
   }
+});
+
+export const parseImplementReplyEffect = Effect.fn('parseImplementReply')(function* (
+  text: unknown,
+): Effect.fn.Return<ImplementReply | { readonly blocked: string }, InvalidWorkerResult> {
+  if (!Predicate.isString(text) || Buffer.byteLength(text) > MAX_REPLY_BYTES) {
+    return yield* InvalidWorkerResult.because('missing or oversized response');
+  }
+  const decoded = yield* decodeJson(withoutOuterFence(text)).pipe(Effect.mapError(() => InvalidWorkerResult.because('malformed JSON')));
+  if (isBlockedReply(decoded)) return { blocked: decoded.blocked };
+  return yield* asWorkerResult(decodeImplement(decoded));
 });
 
 export function parseReply(text: unknown, stage: WorkerStage, options?: ParseOptions): StageResult['result'] {

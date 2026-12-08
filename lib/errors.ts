@@ -32,6 +32,14 @@ export class WorkerTruncated extends Schema.TaggedError<WorkerTruncated>()('Work
   message: Schema.String,
 }) {}
 
+export class GitFailed extends Schema.TaggedError<GitFailed>()('GitFailed', {
+  message: Schema.String,
+}) {}
+
+export class ApplyRefused extends Schema.TaggedError<ApplyRefused>()('ApplyRefused', {
+  message: Schema.String,
+}) {}
+
 export class InspectionRefused extends Schema.TaggedError<InspectionRefused>()('InspectionRefused', {
   message: Schema.String,
 }) {}

@@ -5,14 +5,17 @@ import { checkDispatch, describeModel, resolveDispatch, type DispatchSetting, ty
 import { InvalidInput, messageOf } from './lib/errors.ts';
 import { isWorkerStage } from './lib/contract.ts';
 import { advanceEffect, listEffect, RunObserver, StageWorker, startEffect, statusEffect, type RunListing, type RunStatus } from './lib/run.ts';
-import { piStageWorker } from './lib/worker.ts';
+import { applyEffect, UnitWorker } from './lib/apply.ts';
+import { piStageWorker, piUnitWorker } from './lib/worker.ts';
 
 const usage = [
   '/pipilot start [--inspect <directory>] [--model <stage>=<provider>/<model-id>[:<thinking>]] [--thinking <stage>=<level>] <brief> [evidence-file ...]',
   '/pipilot status [<run-id>]',
   '/pipilot list',
   '/pipilot resume <run-id> [new-evidence-file ...]',
-  'Stages: intake, explore, cross-check, synthesize, review. Unset stages use the current /model and thinking level.',
+  '/pipilot apply <run-id> [--model implement=<provider>/<model-id>[:<thinking>]] [--thinking implement=<level>]',
+  'Stages: intake, explore, cross-check, synthesize, review, implement. Unset stages use the current /model and thinking level.',
+  'apply writes and commits each unit of a ready run on the current branch, starting from a clean working tree.',
 ].join('\n');
 const isVerb = Schema.is(Schema.Literals(['start', 'status', 'resume']));
 const NOTE_PREVIEW = 80;
@@ -31,7 +34,7 @@ const parseArguments = Effect.fnUntraced(function* (line: string) {
   return tokens;
 });
 
-const startOptions = Effect.fnUntraced(function* (args: Array<string>) {
+const startOptions = Effect.fnUntraced(function* (args: Array<string>, allowInspect = true) {
   let inspectPath: string | undefined;
   const settings: Array<DispatchSetting> = [];
   for (let flag = args[0]; flag === '--inspect' || flag === '--model' || flag === '--thinking'; flag = args[0]) {
@@ -39,6 +42,7 @@ const startOptions = Effect.fnUntraced(function* (args: Array<string>) {
     if (value === undefined) return yield* new InvalidInput({ message: `${flag} needs a value\n${usage}` });
     args.splice(0, 2);
     if (flag === '--inspect') {
+      if (!allowInspect) return yield* new InvalidInput({ message: `--inspect applies only to start\n${usage}` });
       if (inspectPath !== undefined) return yield* new InvalidInput({ message: 'Duplicate --inspect' });
       inspectPath = value;
     } else {
@@ -79,9 +83,28 @@ const listing = (runs: ReadonlyArray<RunListing>) => runs.length
     : `${run.id} · ${run.stage} · r${run.revision} · ${run.startedAt} · ${preview(run.note)}`)].join('\n')
   : 'No PiPilot runs in this workspace. Start one with /pipilot start <brief>';
 
+const applySummary = (run: RunStatus) => {
+  const progress = run.apply;
+  if (!progress) return '';
+  const done = progress.units.filter(unit => unit.status === 'committed' || unit.status === 'skipped').length;
+  const retry = progress.status === 'applied' ? '' : `\nContinue with /pipilot apply ${run.id}`;
+  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done · ${progress.note}${retry}`;
+};
+
+const applyOptions = Effect.fnUntraced(function* (args: Array<string>, ctx: ExtensionCommandContext) {
+  const { settings } = yield* startOptions(args, false);
+  const dispatch = yield* resolveDispatch(settings, modelCatalog(ctx));
+  const stages = Object.keys(dispatch ?? {});
+  if (stages.some(stage => stage !== 'implement')) {
+    return yield* new InvalidInput({ message: `apply takes --model and --thinking only for implement\n${usage}` });
+  }
+  return dispatch?.implement;
+});
+
 const nextStep = (run: RunStatus) => {
   if (run.stage === 'blocked' && run.recovery) return `\nAdd evidence or a decision note: /pipilot resume ${run.id} <file> [...]`;
   if (isWorkerStage(run.stage)) return `\nResume with /pipilot resume ${run.id}`;
+  if (run.stage === 'ready' && !run.apply) return `\nApply it with /pipilot apply ${run.id}`;
   return '';
 };
 
@@ -92,6 +115,20 @@ const command = Effect.fn('pipilot')(function* (pi: ExtensionAPI, line: string, 
   if (verb === 'list' || (verb === 'status' && !args.length)) {
     if (args.length) return yield* new InvalidInput({ message: usage });
     return yield* report(listing(yield* listEffect(ctx.cwd)));
+  }
+  if (verb === 'apply') {
+    const dispatch = yield* applyOptions(args, ctx);
+    const [id, ...extra] = args;
+    if (!id || extra.length) return yield* new InvalidInput({ message: usage });
+    if (!ctx.model && !dispatch?.model) return yield* new InvalidInput({ message: 'Select a model with /model first' });
+    const current = yield* statusEffect(ctx.cwd, id);
+    yield* checkDispatch({ implement: current.apply?.dispatch ?? current.dispatch?.implement }, modelCatalog(ctx));
+    yield* report(`Applying PiPilot run ${id}…`);
+    const run = yield* applyEffect(ctx.cwd, id, dispatch ? { dispatch } : {}).pipe(
+      Effect.provideService(UnitWorker, piUnitWorker(ctx)),
+      Effect.provideService(RunObserver, message => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`)),
+    );
+    return yield* report(`PiPilot ${id} · ${run.stage} · revision ${run.revision}${applySummary(run)}\nRun directory: ${run.dir}`);
   }
   const { inspectPath, settings } = verb === 'start' ? yield* startOptions(args) : { inspectPath: undefined, settings: [] };
   const [target, ...sources] = args;
@@ -108,14 +145,14 @@ const command = Effect.fn('pipilot')(function* (pi: ExtensionAPI, line: string, 
       Effect.provideService(StageWorker, piStageWorker(ctx)),
       Effect.provideService(RunObserver, message => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`)),
     );
-  yield* report(`PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${nextStep(run)}${modelSummary(run)}\nRun directory: ${run.dir}`);
+  yield* report(`PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${nextStep(run)}${modelSummary(run)}${applySummary(run)}\nRun directory: ${run.dir}`);
 }, (effect, pi) => effect.pipe(
   Effect.catch(error => Effect.sync(() => pi.sendMessage({ customType: 'pipilot', content: `PiPilot error: ${error.message}`, display: true }))),
 ));
 
 export default function pipilot(pi: ExtensionAPI) {
   pi.registerCommand('pipilot', {
-    description: 'Turn a brief into a reviewed plan. Type /pipilot for usage.',
+    description: 'Turn a brief into a reviewed plan, then apply it. Type /pipilot for usage.',
     handler: async (line: string, ctx: ExtensionCommandContext) => {
       try {
         await Effect.runPromise(command(pi, line, ctx), { signal: ctx.signal });

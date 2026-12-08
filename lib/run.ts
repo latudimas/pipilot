@@ -21,7 +21,7 @@ import {
   type JournalState, type Recovery, type ResearchCursor, type ResearchRequest, type ResearchTask, type RunStage, type Source,
 } from './journal.ts';
 
-type Artifacts = Readonly<Record<string, string>>;
+export type Artifacts = Readonly<Record<string, string>>;
 interface StaleCheck { readonly stale: string; readonly source?: string }
 type CheckResult = StaleCheck | { readonly contents: Artifacts };
 
@@ -80,12 +80,13 @@ export class StageWorker extends Context.Service<StageWorker, {
 export const RunObserver = Context.Reference<Observer>('pipilot/run/RunObserver', { defaultValue: () => () => {} });
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
+export const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_ATTEMPTS = 2, MAX_EXPLORATIONS = 2, MAX_SUPPLEMENTS = 2;
 const MAX_EVIDENCE_FILES = 8, MAX_TOTAL_EVIDENCE_FILES = 16;
 const SOURCE_LIMIT = 64 * 1024, INPUT_LIMIT = 96 * 1024, SUPPLEMENTED_INPUT_LIMIT = 192 * 1024, NOTE_LIMIT = 500;
-const REVIEW_CONTRACT = 2, PLAN_CONTRACT = 2;
+const REVIEW_CONTRACT = 2;
+export const PLAN_CONTRACT = 2;
 const promptFiles = { shared: 'shared', intake: 'intake', explore: 'explore', cross_check: 'cross-check', synthesize: 'synthesize', review: 'review' };
 const inspectedStages: ReadonlySet<WorkerStage> = new Set(['explore', 'cross_check', 'review']);
 
@@ -101,7 +102,7 @@ const checkDir = Effect.fnUntraced(function* (dir: string) {
   return dir;
 });
 
-const ensureDir = Effect.fnUntraced(function* (dir: string) {
+export const ensureDir = Effect.fnUntraced(function* (dir: string) {
   if (!(yield* storage(() => existsSync(dir)))) {
     yield* checkDir(dirname(dir));
     yield* storage(() => mkdirSync(dir, { mode: 0o700 }));
@@ -122,7 +123,7 @@ const readSource = Effect.fnUntraced(function* (root: string, name: string) {
   return source;
 });
 
-const writeAtomic = Effect.fnUntraced(function* (dir: string, name: string, content: string) {
+export const writeAtomic = Effect.fnUntraced(function* (dir: string, name: string, content: string) {
   const path = join(dir, name);
   yield* checkDir(dirname(path));
   const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
@@ -133,7 +134,7 @@ const writeAtomic = Effect.fnUntraced(function* (dir: string, name: string, cont
   return hash(content);
 });
 
-const runDirectory = Effect.fnUntraced(function* (cwd: string, id: string) {
+export const runDirectory = Effect.fnUntraced(function* (cwd: string, id: string) {
   if (!idPattern.test(id)) return yield* new InvalidInput({ message: 'Invalid run ID' });
   const root = yield* storage(() => realpathSync(cwd));
   return { root, dir: yield* checkDir(join(root, '.pipilot', 'runs', id)) };
@@ -142,11 +143,11 @@ const runDirectory = Effect.fnUntraced(function* (cwd: string, id: string) {
 const readPromptPack = storage(() => Object.fromEntries(Object.entries(promptFiles).map(([stage, name]) =>
   [stage, readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), 'utf8')])));
 
-const artifactText = (contents: Artifacts, name: string) => {
+export const artifactText = (contents: Artifacts, name: string) => {
   const text = contents[name];
   return text === undefined ? Effect.fail(new JournalCorrupt({ message: `Missing artifact: ${name}` })) : Effect.succeed(text);
 };
-const jsonArtifact = <A>(decode: (text: string) => Effect.Effect<A, Schema.SchemaError>) => (contents: Artifacts, name: string) =>
+export const jsonArtifact = <A>(decode: (text: string) => Effect.Effect<A, Schema.SchemaError>) => (contents: Artifacts, name: string) =>
   Effect.flatMap(artifactText(contents, name), text => decode(text).pipe(
     Effect.mapError(error => new JournalCorrupt({ message: `Corrupt artifact ${name}: ${error.message}` })),
   ));
@@ -156,17 +157,17 @@ const readIntake = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(Intake
 const readExplore = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(ExploreReply)));
 const readCrossCheck = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(CrossCheckReply)));
 const readAccepted = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(AcceptedResearch)));
-const readPlan = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(Plan)));
+export const readPlan = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(Plan)));
 const readLegacyPlan = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(LegacyPlan)));
 const legacyPlan = (state: JournalState) => state.planContract !== PLAN_CONTRACT;
 
 const researchPath = ({ question, attempt }: ResearchCursor) => `research/q${question + 1}/a${attempt}`;
 const acceptedPath = (question: number) => `research/q${question + 1}/accepted.json`;
 const checkPath = (cursor: ResearchCursor, finding: number) => `${researchPath(cursor)}/cross-check-f${finding + 1}.json`;
-const activeInput = (state: JournalState, contents: Artifacts) => readInput(contents, state.inputSnapshot ?? 'input.json');
-const staleNote = ({ stale, source = 'artifact' }: StaleCheck) => `Changed or missing ${source}: ${stale}. Start a new run.`;
+export const activeInput = (state: JournalState, contents: Artifacts) => readInput(contents, state.inputSnapshot ?? 'input.json');
+export const staleNote = ({ stale, source = 'artifact' }: StaleCheck) => `Changed or missing ${source}: ${stale}. Start a new run.`;
 
-const designArtifacts = Effect.fnUntraced(function* (state: JournalState, contents: Artifacts, revision: number) {
+export const designArtifacts = Effect.fnUntraced(function* (state: JournalState, contents: Artifacts, revision: number) {
   const path = `r${revision}/plan.json`;
   const design: DesignReply = {
     design: yield* artifactText(contents, `r${revision}/design.md`),
@@ -413,7 +414,7 @@ const verifyArtifacts = Effect.fnUntraced(function* (dir: string, state: Journal
   return verified;
 });
 
-const checkRun = Effect.fnUntraced(function* (root: string, dir: string, state: JournalState) {
+export const checkRun = Effect.fnUntraced(function* (root: string, dir: string, state: JournalState) {
   const checked = yield* verifyArtifacts(dir, state);
   if ('stale' in checked) return checked;
   const changed = yield* changedObservationEffect(root, state.observations);

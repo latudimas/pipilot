@@ -6,7 +6,7 @@ import * as Effect from 'effect/Effect';
 import * as Predicate from 'effect/Predicate';
 import * as Schema from 'effect/Schema';
 import { AcceptedFinding, Question, WorkerStage } from './contract.ts';
-import { Dispatch, WorkerModel } from './dispatch.ts';
+import { Dispatch, StageDispatch, WorkerModel } from './dispatch.ts';
 import { InvalidInput, JournalCorrupt, messageOf, RunBusy, storage, StorageFailed } from './errors.ts';
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -56,6 +56,33 @@ const Recovery = Schema.Struct({
 export type Recovery = typeof Recovery.Type;
 export type ResearchRequest = Omit<Recovery, 'stage' | 'evidenceRevision'>;
 
+export const UnitStatus = Schema.Literals(['pending', 'implementing', 'committing', 'committed', 'skipped', 'blocked']);
+export type UnitStatus = typeof UnitStatus.Type;
+
+export const UnitProgress = Schema.Struct({
+  id: Schema.String,
+  status: UnitStatus,
+  attempts: Count,
+  limit: Schema.optionalKey(Count),
+  findings: Schema.optionalKey(Schema.String),
+  message: Schema.optionalKey(Schema.String),
+  commit: Schema.optionalKey(Schema.String),
+  model: Schema.optionalKey(WorkerModel),
+  note: Schema.optionalKey(Schema.String),
+});
+export type UnitProgress = typeof UnitProgress.Type;
+
+export const ApplyState = Schema.Struct({
+  revision: Count,
+  base: Schema.String,
+  status: Schema.Literals(['running', 'blocked', 'applied']),
+  failures: Count,
+  units: Schema.Array(UnitProgress),
+  note: Schema.String,
+  dispatch: Schema.optionalKey(StageDispatch),
+});
+export type ApplyState = typeof ApplyState.Type;
+
 export const JournalState = Schema.Struct({
   stage: RunStage,
   revision: Count,
@@ -67,6 +94,7 @@ export const JournalState = Schema.Struct({
   dispatch: Schema.optionalKey(Dispatch),
   lastWorker: Schema.optionalKey(WorkerModel),
   producedBy: Schema.optionalKey(Schema.Record(Schema.String, WorkerModel)),
+  apply: Schema.optionalKey(ApplyState),
   observations: Schema.optionalKey(Digests),
   cursor: Schema.optionalKey(ResearchCursor),
   followups: Schema.optionalKey(Schema.Array(ResearchTask)),

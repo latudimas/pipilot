@@ -3,7 +3,7 @@ import * as Schema from 'effect/Schema';
 import type { WorkerStage } from './contract.ts';
 import { InvalidInput } from './errors.ts';
 
-export const DispatchStage = Schema.Literals(['intake', 'explore', 'cross_check', 'synthesize', 'review']);
+export const DispatchStage = Schema.Literals(['intake', 'explore', 'cross_check', 'synthesize', 'review', 'implement']);
 export type DispatchStage = typeof DispatchStage.Type;
 const isDispatchStage = Schema.is(DispatchStage);
 
@@ -23,6 +23,7 @@ export const Dispatch = Schema.Struct({
   cross_check: Schema.optionalKey(StageDispatch),
   synthesize: Schema.optionalKey(StageDispatch),
   review: Schema.optionalKey(StageDispatch),
+  implement: Schema.optionalKey(StageDispatch),
 });
 export type Dispatch = typeof Dispatch.Type;
 
@@ -41,7 +42,7 @@ export const dispatchStage = (stage: WorkerStage): DispatchStage => stage === 'd
 
 export const describeModel = (model: WorkerModel) => `${model.provider}/${model.id}${model.thinking ? ` · thinking ${model.thinking}` : ''}`;
 
-const stageNames = 'intake, explore, cross-check, synthesize, review';
+const stageNames = 'intake, explore, cross-check, synthesize, review, implement';
 const thinkingNames = ThinkingLevel.literals.join(', ');
 
 const parseStage = Effect.fnUntraced(function* (setting: DispatchSetting) {

@@ -9,8 +9,10 @@ import type { StageDispatch, ThinkingLevel, WorkerModel } from './dispatch.ts';
 import { workerCall, WorkerFailed, WorkerTruncated } from './errors.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 import { StageWorker, type WorkerInput } from './run.ts';
+import { UnitWorker, type UnitInput } from './apply.ts';
+import { EDITING_CALL_LIMIT, type Editing } from './editing.ts';
 
-const STAGE_TIMEOUT_SECONDS = 180;
+const STAGE_TIMEOUT_SECONDS = 180, UNIT_TIMEOUT_SECONDS = 900;
 const path = Type.String({ description: 'Workspace-relative path within the inspection scope' });
 const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {} });
 
@@ -41,8 +43,10 @@ const unfinished = ({ model }: StageModel, stopReason: string | undefined, error
   })
   : new WorkerFailed({ message: errorMessage || `Model call ended with ${stopReason ?? 'no response'}` });
 
-function openSession(ctx: ExtensionCommandContext, { model, thinking }: StageModel, system: string, inspection: Inspection) {
-  const customTools = [
+type SessionTools = NonNullable<NonNullable<Parameters<typeof createAgentSession>[0]>['customTools']>;
+
+function inspectionTools(inspection: Inspection): SessionTools {
+  return [
     defineTool({
       name: 'read_file', label: 'Read file', description: 'Read a regular UTF-8 text file up to 64 KiB within the inspection scope.',
       parameters: Type.Object({ path }),
@@ -68,6 +72,63 @@ function openSession(ctx: ExtensionCommandContext, { model, thinking }: StageMod
       },
     }),
   ];
+}
+
+function editingTools(editing: Editing): SessionTools {
+  const file = Type.String({ description: 'Workspace-relative file path' });
+  return [
+    defineTool({
+      name: 'read_file', label: 'Read file', description: 'Read a regular UTF-8 text file up to 256 KiB anywhere in the workspace, except hidden paths.',
+      parameters: Type.Object({ path: file }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(editing.readFile(args.path));
+      },
+    }),
+    defineTool({
+      name: 'list_dir', label: 'List directory', description: 'List visible files and subdirectories of a workspace directory, one level deep. Use "." for the workspace root.',
+      parameters: Type.Object({ path: file }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(editing.listDir(args.path));
+      },
+    }),
+    defineTool({
+      name: 'search_text', label: 'Search text', description: 'Look for a case-sensitive literal in one text file. Returns bounded excerpts and line numbers.',
+      parameters: Type.Object({ path: file, query: Type.String() }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(editing.searchText(args.path, args.query));
+      },
+    }),
+    defineTool({
+      name: 'write_file', label: 'Write file', description: "Create or replace a UTF-8 text file (up to 256 KiB) inside this unit's write scope. Parent directories are created.",
+      parameters: Type.Object({ path: file, content: Type.String() }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(editing.writeFile(args.path, args.content));
+      },
+    }),
+    defineTool({
+      name: 'edit_file', label: 'Edit file', description: "Replace one exact, unique occurrence of oldText with newText in a file inside this unit's write scope.",
+      parameters: Type.Object({ path: file, oldText: Type.String(), newText: Type.String() }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(editing.editFile(args.path, args.oldText, args.newText));
+      },
+    }),
+    defineTool({
+      name: 'delete_file', label: 'Delete file', description: "Delete a regular file inside this unit's write scope.",
+      parameters: Type.Object({ path: file }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(editing.deleteFile(args.path));
+      },
+    }),
+  ];
+}
+
+function openSession(ctx: ExtensionCommandContext, { model, thinking }: StageModel, system: string, customTools: SessionTools) {
   const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
   const resourceLoader: ResourceLoader = {
     getExtensions: () => extensions,
@@ -90,34 +151,40 @@ function openSession(ctx: ExtensionCommandContext, { model, thinking }: StageMod
   });
 }
 
-export const inspectWithPi = Effect.fn('inspectWithPi')(function* (
+const runSession = Effect.fn('runSession')(function* (
   ctx: ExtensionCommandContext,
   model: StageModel,
   system: string,
-  input: WorkerInput,
-  inspection: Inspection,
+  input: unknown,
+  tools: SessionTools,
+  callLimit: number,
+  budgetMessage: string,
 ) {
   const { session } = yield* Effect.acquireRelease(
-    workerCall(() => openSession(ctx, model, system, inspection)),
+    workerCall(() => openSession(ctx, model, system, tools)),
     ({ session }) => Effect.sync(() => session.dispose()),
   );
   let calls = 0;
   yield* Effect.acquireRelease(
     Effect.sync(() => session.subscribe(event => {
-      if (event.type === 'tool_execution_start' && ++calls > INSPECTION_CALL_LIMIT) void session.abort();
+      if (event.type === 'tool_execution_start' && ++calls > callLimit) void session.abort();
     })),
     unsubscribe => Effect.sync(unsubscribe),
   );
   yield* workerCall(() => session.prompt(JSON.stringify(input)));
-  if (calls > INSPECTION_CALL_LIMIT) {
-    return yield* new WorkerFailed({ message: 'Inspection call budget exhausted; narrow the question or scope' });
-  }
+  if (calls > callLimit) return yield* new WorkerFailed({ message: budgetMessage });
   const response = session.messages.findLast(message => message.role === 'assistant');
   if (response?.stopReason !== 'stop') {
     return yield* unfinished(model, response?.stopReason, response?.errorMessage);
   }
   return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
 }, Effect.scoped);
+
+export const inspectWithPi = (ctx: ExtensionCommandContext, model: StageModel, system: string, input: WorkerInput, inspection: Inspection) =>
+  runSession(ctx, model, system, input, inspectionTools(inspection), INSPECTION_CALL_LIMIT, 'Inspection call budget exhausted; narrow the question or scope');
+
+export const implementWithPi = (ctx: ExtensionCommandContext, model: StageModel, system: string, input: UnitInput, editing: Editing) =>
+  runSession(ctx, model, system, input, editingTools(editing), EDITING_CALL_LIMIT, 'Tool call budget exhausted; split the unit or narrow its scope');
 
 export const completeWithPi = Effect.fn('completeWithPi')(function* (
   ctx: ExtensionCommandContext,
@@ -148,6 +215,20 @@ export const piStageWorker = (ctx: ExtensionCommandContext) => StageWorker.of({
     Effect.timeoutOrElse({
       duration: `${STAGE_TIMEOUT_SECONDS} seconds`,
       orElse: () => Effect.fail(new WorkerFailed({ message: `Model call timed out after ${STAGE_TIMEOUT_SECONDS} seconds` })),
+    }),
+  ),
+});
+
+export const piUnitWorker = (ctx: ExtensionCommandContext) => UnitWorker.of({
+  describe: dispatch => Effect.sync(() => {
+    const resolved = stageModel(ctx, dispatch);
+    return resolved && describeStageModel(resolved);
+  }),
+  run: ({ system, input, editing, dispatch }) => requireStageModel(ctx, dispatch).pipe(
+    Effect.flatMap(model => implementWithPi(ctx, model, system, input, editing)),
+    Effect.timeoutOrElse({
+      duration: `${UNIT_TIMEOUT_SECONDS} seconds`,
+      orElse: () => Effect.fail(new WorkerFailed({ message: `Implementation timed out after ${UNIT_TIMEOUT_SECONDS} seconds` })),
     }),
   ),
 });

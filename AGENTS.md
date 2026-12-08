@@ -2,9 +2,11 @@
 
 ## Scope
 
-- PiPilot is a design-only extension for Pi. It turns a brief and explicitly provided evidence into a validated, reviewed plan.
-- Do not add implementation, shell execution, or workspace write tools to planning.
+- PiPilot is a Pi extension that turns a brief and explicitly provided evidence into a validated, reviewed plan, then applies it with `/pipilot apply`.
+- Keep planning stages (intake through review) free of implementation, shell execution, and workspace write tools.
 - Keep repository inspection opt-in, read-only, and limited to the authorized directory.
+- Apply writes directly to the checked-out branch, as Meta7 does. Do not add branch checks or worktrees unless asked.
+- Apply workers write only inside their unit's scope through `lib/editing.ts`. Git runs only from the controller (`lib/git.ts`), with fixed arguments and no shell. Gates are code, and a unit is committed only after they pass.
 
 ## Code conventions
 
@@ -41,7 +43,9 @@
 - `lib/errors.ts`: tagged errors shared by all modules.
 - `lib/inspection.ts` and `lib/worker.ts`: scoped file access and isolated Pi workers.
 - `lib/dispatch.ts`: per-stage model and thinking settings, and the model provenance schemas.
-- `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs.
+- `lib/apply.ts`: `/pipilot apply` controller, unit order, gates, commits, and the `UnitWorker` service.
+- `lib/editing.ts` and `lib/git.ts`: scoped write tools for apply workers, and the controller's git calls.
+- `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs. `apply` snapshots `implement.md` when it starts.
 
 ## Journal invariants
 

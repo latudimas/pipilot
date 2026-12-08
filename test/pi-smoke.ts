@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,3 +147,77 @@ async function smoke(scoped: boolean, supplement = false) {
 await smoke(false);
 await smoke(true);
 await smoke(false,true);
+
+async function smokeApply() {
+  const dir = mkdtempSync(join(tmpdir(),'pipilot-smoke-apply-'));
+  const profile = join(dir,'profile'), repo = join(dir,'repo');
+  mkdirSync(profile); mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync('git',args,{cwd:repo,encoding:'utf8'}).trim();
+  git('init','-q','-b','main'); git('config','user.name','Smoke'); git('config','user.email','smoke@example.com'); git('config','commit.gpgsign','false');
+  writeFileSync(join(repo,'my brief.md'),'Keep drafts.');
+  git('add','-A'); git('commit','-q','-m','Add brief');
+  const unitPlan = {requirements:plan.requirements,invariants:[],units:[{id:'save',summary:'Store drafts',requires:['R1'],invariants:[],scope:['src/drafts.ts'],dependsOn:[],checks:['Draft survives reload']}]};
+  const requests: FixtureRequest[] = [];
+  const replies = [
+    {requirements:plan.requirements,questions:[]},
+    {design:'Persist drafts in src/drafts.ts.',plan:unitPlan},
+    {verdict:'approve',report:'R1 has a reload check.'},
+    tool('write_file',{path:'src/drafts.ts',content:'export const drafts: string[] = [];\n'}),
+    {outcome:'changed',summary:'Added an in-memory draft list.',commitMessage:'Keep drafts in memory'},
+  ];
+  const server = createServer(async (req,res) => {
+    req.setEncoding('utf8');
+    let data=''; for await (const chunk of req as AsyncIterable<string>) data+=chunk;
+    const payload: unknown = JSON.parse(data);
+    const reply=replies[requests.length];
+    requests.push(payload as FixtureRequest);
+    if (!reply) { res.writeHead(400); res.end('Unexpected extra model request'); return; }
+    const toolCall = 'name' in reply;
+    const delta=toolCall ? {tool_calls:[{index:0,id:`call_${requests.length}`,type:'function',function:reply}]} : {content:JSON.stringify(reply)};
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    for(const [change,finish_reason] of [[{role:'assistant',...delta},null],[{},toolCall?'tool_calls':'stop']]) {
+      res.write(`data: ${JSON.stringify({id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:change,finish_reason}]})}\n\n`);
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  writeFileSync(join(profile,'models.json'),JSON.stringify({providers:{loopback:{baseUrl:`http://127.0.0.1:${address.port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture'}]}}}));
+  const pi=spawn('pi',['--agent-dir',profile,'--mode','rpc','--provider','loopback','--model','fixture','--offline','--no-session','--no-extensions','--no-mcp','--no-context-files','-e',fileURLToPath(new URL('../extension.ts',import.meta.url))],{cwd:repo,stdio:['pipe','pipe','pipe']});
+  const exit=once(pi,'exit');let stderr='';pi.stderr.on('data',c=>stderr+=c);
+  const timer=setTimeout(()=>pi.kill('SIGKILL'),30000);
+  try {
+    const lines = createInterface({input:pi.stdout})[Symbol.asyncIterator]();
+    const output: string[] = [];
+    async function prompt(id: string, message: string) {
+      pi.stdin.write(JSON.stringify({id,type:'prompt',message})+'\n');
+      for (;;) {
+        const line=await lines.next();
+        if (line.done) assert.fail('Pi exited before replying');
+        output.push(line.value);
+        const decoded: unknown = JSON.parse(line.value);
+        const msg = decoded as { id?: string; success?: boolean };
+        if(msg.id===id) { assert.equal(msg.success,true,JSON.stringify(msg)); return; }
+      }
+    }
+    await prompt('start','/pipilot start "my brief.md"');
+    const [id]=readdirSync(join(repo,'.pipilot/runs'));
+    assert.equal(status(repo,id).stage,'ready');
+    assert.ok(output.some(line=>line.includes(`Apply it with /pipilot apply ${id}`)));
+    await prompt('apply',`/pipilot apply ${id}`);
+    const run=status(repo,id);
+    assert.equal(run.apply?.status,'applied',run.apply?.note);
+    assert.equal(requests.length,replies.length);
+    assert.match(JSON.stringify(requests[3].messages[0].content),/implement one work unit/);
+    assert.deepEqual((requests[3].tools??[]).map(t=>t.function.name).sort(),['delete_file','edit_file','list_dir','read_file','search_text','write_file']);
+    assert.equal(git('log','-1','--format=%s'),'Keep drafts in memory');
+    assert.equal(readFileSync(join(repo,'src/drafts.ts'),'utf8'),'export const drafts: string[] = [];\n');
+    assert.equal(git('status','--porcelain','--','src'),'');
+    assert.ok(output.some(line=>line.includes('Apply: applied · 1 of 1 units done')));
+    console.log('PASS: installed Pi → reviewed plan → applied and committed one unit');
+  } catch(e) { console.error(stderr); throw e; }
+  finally { pi.stdin.end(); await exit; clearTimeout(timer); server.close(); rmSync(dir,{recursive:true,force:true}); }
+}
+
+await smokeApply();
