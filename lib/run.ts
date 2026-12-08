@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Effect, Result, type Program } from '../vendor/effect.mjs';
+import * as Effect from 'effect/Effect';
+import * as Result from 'effect/Result';
 import {
   isWorkerStage, parseStageResultEffect, type CrossCheckReply, type DesignReply, type ExploreReply, type Finding,
   type IntakeReply, type Plan, type Question, type Requirement, type StageResult, type WorkerStage,
@@ -101,7 +102,7 @@ function database(dir: string, readOnly = false) {
   if (existsSync(path) && realpathSync(path) !== path) throw new Error('Unsafe journal path');
   return new DatabaseSync(path, { readOnly });
 }
-function withDatabase<A, E, R>(dir: string, readOnly: boolean, use: (db: DatabaseSync) => Program<A, E, R>) {
+function withDatabase<A, E, R>(dir: string, readOnly: boolean, use: (db: DatabaseSync) => Effect.Effect<A, E, R>) {
   return Effect.acquireUseRelease(
     attempt(() => database(dir, readOnly)),
     use,
@@ -159,7 +160,7 @@ function inspectArtifacts(dir: string, state: JournalState): CheckResult {
   }
   return { contents };
 }
-function inspect(root: string, dir: string, state: JournalState): Program<CheckResult, Error> {
+function inspect(root: string, dir: string, state: JournalState): Effect.Effect<CheckResult, Error> {
   return Effect.gen(function* () {
     const checked = yield* attempt(() => inspectArtifacts(dir, state));
     if ('stale' in checked) return checked;
@@ -380,7 +381,7 @@ function lock(db: DatabaseSync) {
   }
 }
 
-function inTransaction<A, E, R>(db: DatabaseSync, use: Program<A, E, R>) {
+function inTransaction<A, E, R>(db: DatabaseSync, use: Effect.Effect<A, E, R>) {
   // The writer lock spans one worker stage. An interrupted fiber releases it without committing.
   return Effect.acquireUseRelease(attempt(() => lock(db)), () => use, () => attempt(() => {
     if (db.isTransaction) db.exec('ROLLBACK');

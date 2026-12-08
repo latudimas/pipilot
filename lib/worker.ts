@@ -3,7 +3,7 @@ import {
   type ExtensionCommandContext, type ResourceLoader,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { Effect } from '../vendor/effect.mjs';
+import * as Effect from 'effect/Effect';
 import { attempt, attemptPromise } from './effect.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { Effect, Result } from '../vendor/effect.mjs';
+import * as Effect from 'effect/Effect';
+import * as Result from 'effect/Result';
 import { attempt } from './effect.ts';
 
 const FILE_LIMIT = 64 * 1024, BYTE_BUDGET = 192 * 1024, RECORD_LIMIT = 128;

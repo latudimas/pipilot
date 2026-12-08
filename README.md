@@ -8,11 +8,12 @@ brief + evidence → intake → [explore → cross-check] → synthesize → rev
 
 ## Try it
 
-Use Pi 1.8.0 and Node.js 22.19+ with `node:sqlite`. No build or project dependency install is needed to load the extension. Pi supplies its host APIs, Node runs the controller's erasable TypeScript directly, and the pinned Effect runtime is checked in at `vendor/effect.mjs`.
+Use Pi 1.8.0 and Node.js 22.19+ with `node:sqlite`. Install the pinned Effect runtime before loading the extension. Pi supplies its host APIs, and Node runs the controller’s TypeScript directly without a build.
 
 ```sh
 git clone https://github.com/latudimas/pipilot.git
 cd pipilot
+npm ci --omit=dev
 pi -e ./extension.ts
 ```
 
@@ -75,14 +76,13 @@ The controller validates unique IDs, dependency references, acyclicity, nonempty
 ## Verify
 
 ```sh
-npm ci                            # development and vendoring tools
-npm run typecheck                 # strict TypeScript, no explicit any, no compiler emit
-npm test                          # controller, validation, recovery, locking, cancellation
-node test/pi-smoke.ts             # real Pi CLI, temporary profile, loopback model fixture
-npm run vendor:effect -- --check  # verify the checked-in runtime matches the pinned source
+npm ci
+npm run typecheck        # strict TypeScript, no compiler emit
+npm test                 # controller, validation, recovery, locking, cancellation
+node test/pi-smoke.ts    # real Pi CLI, temporary profile, loopback model fixture
 ```
 
-Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider response quality and formal correctness are not claimed. Run `npm run vendor:effect` after changing the pinned Effect version or its entry point. Both vendoring commands use a pinned esbuild fetched by npm on demand; ordinary development and extension use don't need it.
+Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider response quality and formal correctness are not claimed.
 
 ## Scope
 

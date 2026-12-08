@@ -1,4 +1,5 @@
-import { Effect, Schema, type Program } from '../vendor/effect.mjs';
+import * as Effect from 'effect/Effect';
+import * as Schema from 'effect/Schema';
 import { attempt } from './effect.ts';
 
 export interface Requirement { id: string; text: string }
@@ -155,7 +156,7 @@ function validateStageResult(decoded: unknown, bytes: number, stage: WorkerStage
   return { stage, result: { design, plan } };
 }
 
-export function parseStageResultEffect(text: unknown, stage: WorkerStage, { legacyReview = false } = {}): Program<StageResult, Error> {
+export function parseStageResultEffect(text: unknown, stage: WorkerStage, { legacyReview = false } = {}): Effect.Effect<StageResult, Error> {
   return Effect.gen(function* () {
     if (typeof text !== 'string' || Buffer.byteLength(text) > 256 * 1024) {
       return yield* Effect.fail(new Error('Invalid worker result: missing or oversized response'));
