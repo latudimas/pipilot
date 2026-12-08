@@ -2,18 +2,30 @@
 
 ## Scope
 
-PiPilot is a design-only extension for Pi. It turns a brief and explicitly provided evidence into a validated, reviewed plan. Do not add implementation, shell execution, or workspace write tools as part of planning. Keep repository inspection opt-in, read-only, and limited to the authorized directory.
+- PiPilot is a design-only extension for Pi. It turns a brief and explicitly provided evidence into a validated, reviewed plan.
+- Do not add implementation, shell execution, or workspace write tools to planning.
+- Keep repository inspection opt-in, read-only, and limited to the authorized directory.
 
 ## Code conventions
 
-- Use strict TypeScript **7.0.2**. Do not write or introduce `any` types. Use `unknown` and narrow untrusted data at the boundary.
-- Keep TypeScript source and tests comment-free. Use descriptive names; put explanations in docs.
-- Keep the extension runnable as native, erasable TypeScript without a build step. Do not add `scripts/`, `vendor/`, or custom check tooling. On the Effect branch, import the pinned npm dependency directly instead of bundling it.
+- Use strict TypeScript **7.0.2**.
+- Do not write or introduce `any` types. Use `unknown` and narrow untrusted data at the boundary.
+- Keep TypeScript source and tests comment-free. Use descriptive names, and put explanations in docs.
+- Keep the extension runnable as native, erasable TypeScript with no build step.
+- Do not add `scripts/`, `vendor/`, or custom check tooling.
+- Import `effect` directly from the pinned npm dependency. Do not bundle or vendor it.
 - Keep changes scoped. Update tests and user-facing docs when behavior changes.
 
 ## Effect reference
 
-PiPilot pins `effect` 4.2.1. Before writing Effect code, read `node_modules/effect/AGENTS.md`, the Effect guide that ships with the installed version. For examples and API details, read `node_modules/effect/ai-docs/` and `node_modules/effect/src/` directly. Search tools skip `node_modules` by default, so open these paths explicitly. Prefer them over web results, other copies of Effect, or Effect 3 patterns. Treat them as read-only, and import from `effect` as usual. Run `npm ci` first if they are missing.
+- PiPilot pins `effect` **4.2.1**. Use Effect 4 APIs only, not Effect 3 patterns.
+- Before writing Effect code, read `node_modules/effect/AGENTS.md`, the guide that ships with the installed version.
+- For examples, read `node_modules/effect/ai-docs/`.
+- For API details and signatures, read `node_modules/effect/src/`.
+- Search tools skip `node_modules` by default, so open these paths explicitly.
+- Prefer these files over web results or other copies of Effect.
+- Treat these files as read-only. Import from `effect` as usual, never from `node_modules/effect/src/`.
+- If the paths are missing, run `npm ci`.
 
 ## Where to work
 
@@ -25,21 +37,32 @@ PiPilot pins `effect` 4.2.1. Before writing Effect code, read `node_modules/effe
 
 ## Journal invariants
 
-Each run has its own SQLite journal and artifact directory. `events.seq` is a SQLite-assigned integer within that run; the run ID is a UUID. For same-run updates, acquire the writer lock before reading the checkpoint and keep it through the stage commit. Cancellation must release the lock without spending a retry, and resume must preserve accepted work. If adding parallel workers within a run, have them return results to a controller that validates and merges them; a unique sequence number alone does not prevent lost updates.
+- Each run has its own SQLite journal and artifact directory.
+- The run ID is a UUID. `events.seq` is a SQLite-assigned integer within that run.
+- For same-run updates, acquire the writer lock before reading the checkpoint, and hold it through the stage commit.
+- Cancellation must release the lock without spending a retry.
+- Resume must preserve accepted work.
+- If you add parallel workers within a run, have them return results to a controller that validates and merges them. A unique sequence number alone does not prevent lost updates.
 
 ## Verification
 
-Use Node 22.19+ with `node:sqlite` and Pi 1.8.0 on `PATH`.
+- Requirements: Node 22.19+ with `node:sqlite`, and Pi 1.8.0 on `PATH`.
+- Run these in order:
 
-```sh
-npm ci
-npm run typecheck
-npm test
-node test/pi-smoke.ts
-```
+  ```sh
+  npm ci
+  npm run typecheck
+  npm test
+  node test/pi-smoke.ts
+  ```
 
-The smoke test uses a temporary Pi profile and a loopback model fixture. Do not use live model calls for routine verification or benchmarks. For a runtime-only Effect checkout, use `npm ci --omit=dev` before loading the extension.
+- The smoke test uses a temporary Pi profile and a loopback model fixture.
+- Do not use live model calls for routine verification or benchmarks.
+- For a runtime-only checkout, run `npm ci --omit=dev` before loading the extension.
 
 ## Git
 
-Check the current branch and follow the operator’s instructions on pushing and merging. `plain-ts` is the pre-Effect backup; do not move it. Keep changes for an open PR on its head branch unless asked otherwise.
+- Check the current branch first.
+- Follow the operator's instructions on pushing and merging.
+- `plain-ts` is the pre-Effect backup. Do not move it.
+- Keep changes for an open PR on its head branch unless asked otherwise.
