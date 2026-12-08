@@ -55,7 +55,7 @@ async function smoke(scoped: boolean, supplement = false) {
     const toolCall = 'name' in reply;
     const delta=toolCall
       ? {tool_calls:[{index:0,id:`call_${requests.length}`,type:'function',function:reply}]}
-      : {content:JSON.stringify(reply)};
+      : {content:requests.length===1?'```json\n'+JSON.stringify(reply)+'\n```':JSON.stringify(reply)};
     res.writeHead(200,{'Content-Type':'text/event-stream'});
     for(const [change,finish_reason] of [[{role:'assistant',...delta},null],[{},toolCall?'tool_calls':'stop']]) {
       res.write(`data: ${JSON.stringify({id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:change,finish_reason}]})}\n\n`);
@@ -76,11 +76,13 @@ async function smoke(scoped: boolean, supplement = false) {
       : dispatched ? '/pipilot start --model review=loopback/fixture-review:high --thinking synthesize=low "my brief.md" storage.md'
       : '/pipilot start "my brief.md" storage.md';
     const lines = createInterface({input:pi.stdout})[Symbol.asyncIterator]();
+    const output: string[] = [];
     async function prompt(id: string, message: string) {
       pi.stdin.write(JSON.stringify({id,type:'prompt',message})+'\n');
       for (;;) {
         const line=await lines.next();
         if (line.done) assert.fail('Pi exited before replying');
+        output.push(line.value);
         const decoded: unknown = JSON.parse(line.value);
         const msg = decoded as { id?: string; success?: boolean };
         if(msg.id===id) { assert.equal(msg.success,true,JSON.stringify(msg)); return; }
@@ -95,6 +97,10 @@ async function smoke(scoped: boolean, supplement = false) {
     }
     const run=status(dir,id);
     assert.equal(run.stage,'ready',run.note); assert.equal(requests.length,replies.length);
+    assert.ok(output.some(line=>line.includes(`Starting PiPilot run ${id}`)));
+    assert.ok(!output.some(line=>line.includes('Resume with')));
+    await prompt('list','/pipilot list');
+    assert.ok(output.some(line=>line.includes('PiPilot runs, newest first') && line.includes(`${id} · ready · r${run.revision}`)));
     const stages=scoped?[0,1,4,6,7]:[0,1,2,3,4];
     const signals=[/Normalize the brief/,/Investigate only/,/Independently cross-check/,/smallest coherent design/,/Independently review/];
     for(const [i,index] of stages.entries()) {

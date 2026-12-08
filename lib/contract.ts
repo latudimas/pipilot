@@ -208,6 +208,8 @@ export type StageResult =
   | { readonly stage: 'review'; readonly result: ReviewReply };
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const outerFence = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/i;
+const withoutOuterFence = (text: string) => outerFence.exec(text)?.[1] ?? text;
 const decodeIntake = Schema.decodeUnknownEffect(IntakeReply);
 const decodeExplore = Schema.decodeUnknownEffect(ExploreReply);
 const decodeCrossCheck = Schema.decodeUnknownEffect(CrossCheckReply);
@@ -228,7 +230,7 @@ export const parseStageResultEffect = Effect.fn('parseStageResult')(function* (
   if (!Predicate.isString(text) || Buffer.byteLength(text) > MAX_REPLY_BYTES) {
     return yield* InvalidWorkerResult.because('missing or oversized response');
   }
-  const decoded = yield* decodeJson(text).pipe(Effect.mapError(() => InvalidWorkerResult.because('malformed JSON')));
+  const decoded = yield* decodeJson(withoutOuterFence(text)).pipe(Effect.mapError(() => InvalidWorkerResult.because('malformed JSON')));
   if (isBlockedReply(decoded) && (stage !== 'review' || !Predicate.hasProperty(decoded, 'verdict'))) {
     return stage === 'review'
       ? { stage, result: { verdict: 'blocked', report: decoded.blocked } }

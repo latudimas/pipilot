@@ -21,12 +21,13 @@ In Pi, select an authenticated model and run:
 
 ```text
 /pipilot start examples/draft-brief.md
+/pipilot list
 /pipilot status <run-id>
 /pipilot resume <run-id>
 /pipilot resume <run-id> "docs/storage decision.md"
 ```
 
-To try it from another repo, launch Pi **in that repo** with `pi -e /absolute/path/to/pipilot/extension.ts`. Paths for the brief and evidence are relative to that workspace. For example: `/pipilot start "docs/draft brief.md" src/storage.ts tests/storage.test.ts`. For ongoing use, Pi also accepts a local package path: `pi install /absolute/path/to/pipilot` (opt-in; not required).
+`/pipilot start` runs the stages right away and reports where the run stopped. `/pipilot list`, or `/pipilot status` without an ID, shows this workspace's runs, newest first, so you can find a run ID again after restarting Pi. To try it from another repo, launch Pi **in that repo** with `pi -e /absolute/path/to/pipilot/extension.ts`. Paths for the brief and evidence are relative to that workspace. For example: `/pipilot start "docs/draft brief.md" src/storage.ts tests/storage.test.ts`. For ongoing use, Pi also accepts a local package path: `pi install /absolute/path/to/pipilot` (opt-in; not required).
 
 **What gets sent:** By default, PiPilot uses the currently selected Pi model and thinking level for each stage, in a fresh context without conversation history. See [per-stage models](#per-stage-models) to choose a different model or thinking level for a stage. By default it sends only the supplied files and stage inputs. Explicitly include applicable project instructions and relevant code as evidence; don’t include secrets. Up to eight evidence files, 64 KiB per file and 96 KiB total serialized input.
 
@@ -81,7 +82,8 @@ Tool results are sent to the selected model. Grant only the directory you want t
 
 The controller validates unique IDs, dependency references, acyclicity, nonempty checks, and requirement coverage before spending a review call. Plans also list invariants, the properties that must never break, optionally tagged `security`. Each unit names the invariants it upholds and its write `scope`: the workspace-relative files or directories it changes. Every invariant must be upheld by at least one unit. Two units with overlapping scopes (the same path, or one nested inside the other) must be ordered through `dependsOn`, so a later implementer never has two independent units writing the same files. Runs started before this contract keep their original plan shape. Synthesis plans checks by inverting each requirement or invariant's contract: a behavioral check when the precondition holds, and a check that the property still holds, or fails safely, when the precondition is absent, interrupted, or adversarial. The reviewer judges whether the requirements and checks actually address the brief, and requests a design revision for units whose checks only cover the happy path or existence. `ready` means *reviewed design*, not proven correctness or passing implementation tests.
 
-- **Model error or malformed JSON:** stops at that stage. Use `resume` for one more attempt. A second failure blocks that stage. Provider/client retries may occur within a model call.
+- **Model error or malformed JSON:** stops at that stage. Use `resume` for one more attempt. A second failure blocks that stage. Provider/client retries may occur within a model call. A reply wrapped in a single Markdown code fence (` ```json `) is accepted. Anything else around the JSON object is still rejected.
+- **Reply cut off at the output limit:** stops at that stage without spending a retry, because repeating the same call would be cut off again. Before resuming, narrow the brief, lower the thinking level, raise the model's `maxTokens` in the Pi profile, or switch to a model with a larger output limit. If you set the stage's model or thinking level with `--model` or `--thinking`, those settings are frozen for the run, so only `maxTokens` or a new run can change them.
 - **Finding rejected:** re-explore only that question with the discrepancy notes and cross-check its new findings. One re-exploration is allowed per question. A failed cross-check call instead resumes at that finding without repeating exploration.
 - **Design revision (`revise_design`):** return to synthesis with the existing accepted research and review feedback, then review the new revision.
 - **Evidence revision (`revise_evidence`):** append targeted questions, cross-check their findings, then synthesize and review a new revision. Earlier accepted research is retained. If review requests a file not already supplied or inspected, it pauses for operator input rather than reading the requested path automatically. There is one automatic revision per route.

@@ -106,6 +106,14 @@ export const latestState = Effect.fnUntraced(function* (db: DatabaseSync): Effec
   );
 });
 
+export const startedAt = Effect.fnUntraced(function* (db: DatabaseSync): Effect.fn.Return<string, JournalCorrupt | StorageFailed> {
+  const row = yield* storage(() => db.prepare('SELECT at FROM events ORDER BY seq LIMIT 1').get());
+  if (!Predicate.hasProperty(row, 'at') || !Predicate.isString(row.at)) {
+    return yield* new JournalCorrupt({ message: 'Incomplete run: create a new run' });
+  }
+  return row.at;
+});
+
 export const recordState = Effect.fnUntraced(function* (db: DatabaseSync, event: string, state: JournalState) {
   const at = DateTime.formatIso(yield* DateTime.now);
   yield* storage(() => db.prepare('INSERT INTO events(at,event,state) VALUES (?,?,?)').run(at, event, JSON.stringify(state)));

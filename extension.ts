@@ -3,16 +3,19 @@ import * as Effect from 'effect/Effect';
 import * as Schema from 'effect/Schema';
 import { checkDispatch, describeModel, resolveDispatch, type DispatchSetting, type ModelCatalog } from './lib/dispatch.ts';
 import { InvalidInput, messageOf } from './lib/errors.ts';
-import { advanceEffect, RunObserver, StageWorker, startEffect, statusEffect, type RunStatus } from './lib/run.ts';
+import { isWorkerStage } from './lib/contract.ts';
+import { advanceEffect, listEffect, RunObserver, StageWorker, startEffect, statusEffect, type RunListing, type RunStatus } from './lib/run.ts';
 import { piStageWorker } from './lib/worker.ts';
 
 const usage = [
   '/pipilot start [--inspect <directory>] [--model <stage>=<provider>/<model-id>[:<thinking>]] [--thinking <stage>=<level>] <brief> [evidence-file ...]',
-  '/pipilot status <run-id>',
+  '/pipilot status [<run-id>]',
+  '/pipilot list',
   '/pipilot resume <run-id> [new-evidence-file ...]',
   'Stages: intake, explore, cross-check, synthesize, review. Unset stages use the current /model and thinking level.',
 ].join('\n');
 const isVerb = Schema.is(Schema.Literals(['start', 'status', 'resume']));
+const NOTE_PREVIEW = 80;
 
 const parseArguments = Effect.fnUntraced(function* (line: string) {
   const tokens: string[] = [];
@@ -65,10 +68,31 @@ const modelSummary = (run: RunStatus) => {
   return parts.length ? `\nModels: ${parts.join(' · ')}` : '';
 };
 
+const preview = (text: string) => {
+  const line = text.split('\n')[0] ?? '';
+  return line.length > NOTE_PREVIEW ? `${line.slice(0, NOTE_PREVIEW - 1)}…` : line;
+};
+
+const listing = (runs: ReadonlyArray<RunListing>) => runs.length
+  ? ['PiPilot runs, newest first:', ...runs.map(run => 'error' in run
+    ? `${run.id} · unreadable · ${preview(run.error)}`
+    : `${run.id} · ${run.stage} · r${run.revision} · ${run.startedAt} · ${preview(run.note)}`)].join('\n')
+  : 'No PiPilot runs in this workspace. Start one with /pipilot start <brief>';
+
+const nextStep = (run: RunStatus) => {
+  if (run.stage === 'blocked' && run.recovery) return `\nAdd evidence or a decision note: /pipilot resume ${run.id} <file> [...]`;
+  if (isWorkerStage(run.stage)) return `\nResume with /pipilot resume ${run.id}`;
+  return '';
+};
+
 const command = Effect.fn('pipilot')(function* (pi: ExtensionAPI, line: string, ctx: ExtensionCommandContext) {
   const report = (text: string) => Effect.sync(() => pi.sendMessage({ customType: 'pipilot', content: text, display: true }));
   const [verb, ...args] = yield* parseArguments(line);
   if (!verb || verb === 'help') return yield* report(usage);
+  if (verb === 'list' || (verb === 'status' && !args.length)) {
+    if (args.length) return yield* new InvalidInput({ message: usage });
+    return yield* report(listing(yield* listEffect(ctx.cwd)));
+  }
   const { inspectPath, settings } = verb === 'start' ? yield* startOptions(args) : { inspectPath: undefined, settings: [] };
   const [target, ...sources] = args;
   if (!target || !isVerb(verb) || (verb === 'status' && sources.length)) return yield* new InvalidInput({ message: usage });
@@ -77,15 +101,14 @@ const command = Effect.fn('pipilot')(function* (pi: ExtensionAPI, line: string, 
   const dispatch = yield* resolveDispatch(settings, catalog);
   if (verb === 'resume') yield* checkDispatch((yield* statusEffect(ctx.cwd, target)).dispatch, catalog);
   const id = verb === 'start' ? yield* startEffect(ctx.cwd, target, sources, { inspectPath, dispatch }) : target;
-  if (verb === 'start') yield* report(`PiPilot run ${id} created. Resume with /pipilot resume ${id}`);
+  if (verb === 'start') yield* report(`Starting PiPilot run ${id}…`);
   const run = verb === 'status'
     ? yield* statusEffect(ctx.cwd, id)
     : yield* advanceEffect(ctx.cwd, id, { evidencePaths: verb === 'resume' ? sources : [] }).pipe(
       Effect.provideService(StageWorker, piStageWorker(ctx)),
       Effect.provideService(RunObserver, message => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`)),
     );
-  const hint = run.stage === 'blocked' && run.recovery ? `\nAdd evidence or a decision note: /pipilot resume ${id} <file> [...]` : '';
-  yield* report(`PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${hint}${modelSummary(run)}\nRun directory: ${run.dir}`);
+  yield* report(`PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${nextStep(run)}${modelSummary(run)}\nRun directory: ${run.dir}`);
 }, (effect, pi) => effect.pipe(
   Effect.catch(error => Effect.sync(() => pi.sendMessage({ customType: 'pipilot', content: `PiPilot error: ${error.message}`, display: true }))),
 ));

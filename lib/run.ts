@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import * as Context from 'effect/Context';
@@ -12,10 +12,12 @@ import {
   type DesignReply, type Finding, type Question, type Requirement, type StageResult, type WorkerStage,
 } from './contract.ts';
 import { describeModel, dispatchStage, type Dispatch, type StageDispatch, type WorkerModel } from './dispatch.ts';
-import { InvalidInput, InvalidWorkerResult, JournalCorrupt, StaleRun, storage, workerCall, type WorkerFailed } from './errors.ts';
+import {
+  InvalidInput, InvalidWorkerResult, JournalCorrupt, StaleRun, storage, workerCall, type WorkerFailed, type WorkerTruncated,
+} from './errors.ts';
 import { changedObservationEffect, createInspection, inspectionScopeEffect, type Inspection } from './inspection.ts';
 import {
-  AcceptedResearch, commit, createJournal, InputSnapshot, inTransaction, latestState, PromptPack, recordState, withJournal,
+  AcceptedResearch, commit, createJournal, InputSnapshot, inTransaction, latestState, PromptPack, recordState, startedAt, withJournal,
   type JournalState, type Recovery, type ResearchCursor, type ResearchRequest, type ResearchTask, type RunStage, type Source,
 } from './journal.ts';
 
@@ -57,13 +59,15 @@ export interface RunStatus extends Omit<JournalState, 'stage'> {
   readonly stage: RunStage | 'stale';
   readonly id: string;
   readonly dir: string;
+  readonly startedAt: string;
 }
+export type RunListing = RunStatus | { readonly id: string; readonly error: string };
 
 export type ModelDescriber = (dispatch: StageDispatch | undefined) => WorkerModel | undefined;
 
 export class StageWorker extends Context.Service<StageWorker, {
   readonly describe: (dispatch: StageDispatch | undefined) => Effect.Effect<WorkerModel | undefined>;
-  readonly run: (request: StageRequest) => Effect.Effect<string, WorkerFailed>;
+  readonly run: (request: StageRequest) => Effect.Effect<string, WorkerFailed | WorkerTruncated>;
 }>()('pipilot/run/StageWorker') {
   static fromCallback(worker: Worker, describe: ModelDescriber = () => undefined) {
     return StageWorker.of({
@@ -450,12 +454,26 @@ export const statusEffect = Effect.fn('status')(function* (cwd: string, id: stri
   const { root, dir } = yield* runDirectory(cwd, id);
   return yield* withJournal(dir, true, Effect.fnUntraced(function* (db: DatabaseSync) {
     const state = yield* latestState(db);
+    const started = yield* startedAt(db);
     const checked = yield* checkRun(root, dir, state);
     const run: RunStatus = 'stale' in checked
-      ? { id, dir, ...state, stage: 'stale', note: staleNote(checked) }
-      : { id, dir, ...state };
+      ? { id, dir, startedAt: started, ...state, stage: 'stale', note: staleNote(checked) }
+      : { id, dir, startedAt: started, ...state };
     return run;
   }));
+});
+
+export const listEffect = Effect.fn('list')(function* (cwd: string) {
+  const root = yield* storage(() => realpathSync(cwd));
+  const runs = join(root, '.pipilot', 'runs');
+  if (!(yield* storage(() => existsSync(runs)))) return [];
+  yield* checkDir(runs);
+  const ids = (yield* storage(() => readdirSync(runs))).filter(name => idPattern.test(name));
+  const listed = yield* Effect.forEach(ids, id => statusEffect(cwd, id).pipe(
+    Effect.catch(error => Effect.succeed<RunListing>({ id, error: error.message })),
+  ));
+  const started = (run: RunListing) => 'startedAt' in run ? run.startedAt : '';
+  return listed.toSorted((left, right) => started(right).localeCompare(started(left)));
 });
 
 const supplement = Effect.fn('supplement')(function* (db: DatabaseSync, root: string, dir: string, paths: ReadonlyArray<string>) {
@@ -540,8 +558,10 @@ const step = Effect.fn('step')(function* (db: DatabaseSync, root: string, dir: s
 
   const reply = yield* Effect.result(workerReply(request, state, contents));
   if (Result.isFailure(reply)) {
-    const failures = state.failures + 1, exhausted = failures >= MAX_ATTEMPTS;
-    const outcome = exhausted ? 'Attempt budget exhausted; start a new run.' : 'Use resume to retry.';
+    const truncated = reply.failure._tag === 'WorkerTruncated';
+    const failures = truncated ? state.failures : state.failures + 1, exhausted = failures >= MAX_ATTEMPTS;
+    const outcome = truncated ? 'No retry was spent; resume after the change.'
+      : exhausted ? 'Attempt budget exhausted; start a new run.' : 'Use resume to retry.';
     yield* recordState(db, 'stage_error', {
       ...state, ...worked, failures, stage: exhausted ? 'blocked' : stage, note: `${reply.failure.message.slice(0, NOTE_LIMIT)}. ${outcome}`,
     });
@@ -579,6 +599,10 @@ export const advanceEffect = Effect.fn('advance')(function* (
 
 export function start(cwd: string, briefPath: string, evidencePaths: ReadonlyArray<string> = [], options?: StartOptions) {
   return Effect.runSync(startEffect(cwd, briefPath, evidencePaths, options));
+}
+
+export function list(cwd: string) {
+  return Effect.runSync(listEffect(cwd));
 }
 
 export function status(cwd: string, id: string) {

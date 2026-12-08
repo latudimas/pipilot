@@ -6,7 +6,7 @@ import { Type } from 'typebox';
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import type { StageDispatch, ThinkingLevel, WorkerModel } from './dispatch.ts';
-import { workerCall, WorkerFailed } from './errors.ts';
+import { workerCall, WorkerFailed, WorkerTruncated } from './errors.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 import { StageWorker, type WorkerInput } from './run.ts';
 
@@ -33,6 +33,13 @@ const requireStageModel = (ctx: ExtensionCommandContext, dispatch: StageDispatch
     : 'Select a model with /model first';
   return Effect.fail(new WorkerFailed({ message }));
 };
+
+const unfinished = ({ model }: StageModel, stopReason: string | undefined, errorMessage: string | undefined) => stopReason === 'length'
+  ? new WorkerTruncated({
+    message: `${model.provider}/${model.id} reply was cut off at its ${model.maxTokens}-token output limit. `
+      + 'Narrow the brief or questions, lower the thinking level, or use a model with a larger output limit',
+  })
+  : new WorkerFailed({ message: errorMessage || `Model call ended with ${stopReason ?? 'no response'}` });
 
 function openSession(ctx: ExtensionCommandContext, { model, thinking }: StageModel, system: string, inspection: Inspection) {
   const customTools = [
@@ -107,17 +114,18 @@ export const inspectWithPi = Effect.fn('inspectWithPi')(function* (
   }
   const response = session.messages.findLast(message => message.role === 'assistant');
   if (response?.stopReason !== 'stop') {
-    return yield* new WorkerFailed({ message: response?.errorMessage || `Model call ended with ${response?.stopReason ?? 'no response'}` });
+    return yield* unfinished(model, response?.stopReason, response?.errorMessage);
   }
   return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
 }, Effect.scoped);
 
 export const completeWithPi = Effect.fn('completeWithPi')(function* (
   ctx: ExtensionCommandContext,
-  { model, thinking }: StageModel,
+  stageModel: StageModel,
   system: string,
   input: WorkerInput,
 ) {
+  const { model, thinking } = stageModel;
   const timestamp = yield* Clock.currentTimeMillis;
   const reasoning = thinking === 'off' ? undefined : thinking;
   const response = yield* workerCall(signal => ctx.modelRegistry.streamSimple(model, {
@@ -125,7 +133,7 @@ export const completeWithPi = Effect.fn('completeWithPi')(function* (
     messages: [{ role: 'user', content: JSON.stringify(input), timestamp }],
   }, { signal, ...(reasoning && { reasoning }) }).result());
   if (response.stopReason !== 'stop') {
-    return yield* new WorkerFailed({ message: response.errorMessage || `Model call ended with ${response.stopReason}` });
+    return yield* unfinished(stageModel, response.stopReason, response.errorMessage);
   }
   return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
 });

@@ -28,6 +28,10 @@ export class WorkerFailed extends Schema.TaggedError<WorkerFailed>()('WorkerFail
   cause: Schema.optionalKey(Schema.Defect()),
 }) {}
 
+export class WorkerTruncated extends Schema.TaggedError<WorkerTruncated>()('WorkerTruncated', {
+  message: Schema.String,
+}) {}
+
 export class InspectionRefused extends Schema.TaggedError<InspectionRefused>()('InspectionRefused', {
   message: Schema.String,
 }) {}
