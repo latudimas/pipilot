@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "A resumable brief-to-reviewed-plan extension for Pi",
+  "license": "MIT",
   "engines": {
     "node": ">=22.19.0"
   },
