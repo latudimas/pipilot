@@ -106,3 +106,17 @@ test('review cannot approve a file changed during the model call', async t => {
   assert.match(result.note,/inspected workspace path: src\/storage.txt/);
   assert.equal(result.files['r1/REVIEW.md'],undefined);
 });
+
+test('a failed attempt does not pin the paths it inspected', async t => {
+  const cwd = workspace(t), id = start(cwd,'brief.md',[],{inspectPath:'src'});
+  const failed = await advance(cwd,id,({stage,inspection}) => {
+    if (stage !== 'explore') return reply(stage);
+    inspection?.readFile('src/storage.txt');
+    throw new Error('Provider failed after reading');
+  });
+  assert.equal(failed.stage,'explore',failed.note);
+  assert.equal(failed.failures,1);
+  assert.equal(failed.observations,undefined);
+  writeFileSync(join(cwd,'src/storage.txt'),'Store drafts locally.\nChanged before retry.\n');
+  assert.equal(status(cwd,id).stage,'explore');
+});

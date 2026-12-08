@@ -1,151 +1,184 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, type Dir } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
-import { attempt } from './effect.ts';
+import * as Schema from 'effect/Schema';
+import { Text } from './contract.ts';
+import { InspectionRefused, storage, type StorageFailed } from './errors.ts';
 
-const FILE_LIMIT = 64 * 1024, BYTE_BUDGET = 192 * 1024, RECORD_LIMIT = 128;
+const FILE_LIMIT = 64 * 1024, BYTE_BUDGET = 192 * 1024, RECORD_LIMIT = 128, DIRECTORY_SCAN_LIMIT = 1000, DIRECTORY_ENTRY_LIMIT = 200;
+const SEARCH_MATCH_LIMIT = 20, SEARCH_EXCERPT_LEAD = 80, SEARCH_EXCERPT_LENGTH = 400;
 export const INSPECTION_CALL_LIMIT = 24;
-type PathKind = 'file' | 'directory';
-interface DirectoryEntry { name: string; kind: PathKind }
-export type ObservationDigests = Record<string, string>;
-export type Inspection = ReturnType<typeof createInspection>['tools'];
 
+type PathKind = 'file' | 'directory';
+interface DirectoryEntry { readonly name: string; readonly kind: PathKind }
+export type ObservationDigests = Readonly<Record<string, string>>;
+export interface Inspection {
+  readFile(name: string): { path: string; text: string };
+  listDir(name: string): { path: string; entries: DirectoryEntry[] };
+  searchText(name: string, query: string): { path: string; matches: { line: number; excerpt: string }[]; truncated: boolean };
+}
+
+const RepoPathInput = Schema.String.check(
+  Schema.isNonEmpty(),
+  Schema.isMaxLength(512),
+  Schema.makeFilter(name => !isAbsolute(name) || 'expected a workspace-relative path'),
+);
+const SearchQuery = Text.check(
+  Schema.isMaxLength(256),
+  Schema.makeFilter(query => !/[\r\n]/.test(query) || 'expected a single line'),
+);
+const isRepoPathInput = Schema.is(RepoPathInput);
+const isSearchQuery = Schema.is(SearchQuery);
+
+const refuse = (message: string) => new InspectionRefused({ message });
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const visible = (name: string) => !name.startsWith('.') && !/[\x00-\x1f\x7f\\:]/.test(name);
+const directoryDigest = (entries: ReadonlyArray<DirectoryEntry>) => hash(JSON.stringify(entries));
+const byName = (left: DirectoryEntry, right: DirectoryEntry) => left.name < right.name ? -1 : Number(left.name !== right.name);
 
-function repoPath(name: unknown) {
-  if (typeof name !== 'string' || !name || name.length > 512 || isAbsolute(name)) throw new Error('Expected a workspace-relative path');
+const repoPath = Effect.fnUntraced(function* (name: unknown): Effect.fn.Return<string, InspectionRefused> {
+  if (!isRepoPathInput(name)) return yield* refuse('Expected a workspace-relative path');
   const parts = name.split('/').filter(part => part && part !== '.');
-  if (parts.some(part => !visible(part))) throw new Error('Hidden paths and parent traversal are not inspectable');
+  if (parts.some(part => !visible(part))) return yield* refuse('Hidden paths and parent traversal are not inspectable');
   return parts.join('/') || '.';
-}
-function locate(root: string, name: string, kind: PathKind) {
+});
+
+const locate = Effect.fnUntraced(function* (root: string, name: string, kind: PathKind): Effect.fn.Return<string, InspectionRefused> {
   const path = resolve(root, name);
   const rel = relative(root, path);
-  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw new Error('Path is outside the workspace');
-  try {
-    if (realpathSync(path) !== path) throw new Error();
-    const stat = lstatSync(path);
-    if (kind === 'file' ? !stat.isFile() : !stat.isDirectory()) throw new Error();
-  } catch { throw new Error(`Expected an existing ${kind} without symlinks: ${name}`); }
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return yield* refuse('Path is outside the workspace');
+  const unsafe = refuse(`Expected an existing ${kind} without symlinks: ${name}`);
+  const real = yield* Effect.try({ try: () => realpathSync(path), catch: () => unsafe });
+  const stat = yield* Effect.try({ try: () => lstatSync(path), catch: () => unsafe });
+  if (real !== path || (kind === 'file' ? !stat.isFile() : !stat.isDirectory())) return yield* unsafe;
   return path;
-}
-export function inspectionScope(root: string, name: string) {
-  const scope = repoPath(name);
-  locate(root, scope, 'directory');
+});
+
+export const inspectionScopeEffect = Effect.fnUntraced(function* (root: string, name: string) {
+  const scope = yield* repoPath(name);
+  yield* locate(root, scope, 'directory');
   return scope;
-}
+});
 
-function file(root: string, name: string) {
-  return Effect.acquireUseRelease(
-    attempt(() => openSync(locate(root, name, 'file'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)),
-    fd => attempt(() => {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > FILE_LIMIT) throw new Error('Expected a regular text file ≤64 KiB');
-      const data = Buffer.alloc(FILE_LIMIT + 1);
-      let size = 0;
-      while (size < data.length) {
-        const n = readSync(fd, data, size, data.length - size, null);
-        if (!n) break;
-        size += n;
-      }
-      if (size > FILE_LIMIT) throw new Error('Expected a regular text file ≤64 KiB');
-      return data.subarray(0, size);
-    }),
-    fd => attempt(() => closeSync(fd)),
-  );
-}
-function directory(root: string, name: string) {
-  return Effect.acquireUseRelease(
-    attempt(() => opendirSync(locate(root, name, 'directory'))),
-    dir => attempt(() => {
-      const entries: DirectoryEntry[] = [];
-      let scanned = 0;
-      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
-        if (++scanned > 1000) throw new Error('Directory is too large to list; use a narrower path');
-        if (!visible(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
-        if (entries.length === 200) throw new Error('Directory is too large to list; use a narrower path');
-        entries.push({ name: entry.name, kind: entry.isDirectory() ? 'directory' : 'file' });
-      }
-      return entries.sort((a, b) => a.name < b.name ? -1 : Number(a.name !== b.name));
-    }),
-    dir => attempt(() => dir.closeSync()),
-  );
-}
-const directoryDigest = (entries: DirectoryEntry[]) => hash(JSON.stringify(entries));
+const readBounded = Effect.fnUntraced(function* (fd: number): Effect.fn.Return<Buffer, InspectionRefused | StorageFailed> {
+  const tooLarge = refuse('Expected a regular text file ≤64 KiB');
+  const stat = yield* storage(() => fstatSync(fd));
+  if (!stat.isFile() || stat.size > FILE_LIMIT) return yield* tooLarge;
+  const data = Buffer.alloc(FILE_LIMIT + 1);
+  let size = 0;
+  while (size < data.length) {
+    const read = yield* storage(() => readSync(fd, data, size, data.length - size, null));
+    if (!read) break;
+    size += read;
+  }
+  if (size > FILE_LIMIT) return yield* tooLarge;
+  return data.subarray(0, size);
+});
 
-export function changedObservationEffect(root: string, observations: ObservationDigests = {}) {
-  return Effect.gen(function* () {
-    for (const [key, digest] of Object.entries(observations)) {
-      const colon = key.indexOf(':'), kind = key.slice(0, colon), name = key.slice(colon + 1);
-      const current = yield* Effect.result(attempt(() => repoPath(name)).pipe(
-        Effect.flatMap(path => kind === 'file' ? Effect.map(file(root, path), hash) : Effect.map(directory(root, path), directoryDigest)),
-      ));
-      if (Result.isFailure(current) || current.success !== digest) return name;
-    }
-  });
-}
+const readEntries = Effect.fnUntraced(function* (dir: Dir): Effect.fn.Return<DirectoryEntry[], InspectionRefused | StorageFailed> {
+  const tooLarge = refuse('Directory is too large to list; use a narrower path');
+  const entries: DirectoryEntry[] = [];
+  let scanned = 0;
+  for (let entry = yield* storage(() => dir.readSync()); entry; entry = yield* storage(() => dir.readSync())) {
+    if (++scanned > DIRECTORY_SCAN_LIMIT) return yield* tooLarge;
+    if (!visible(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
+    if (entries.length === DIRECTORY_ENTRY_LIMIT) return yield* tooLarge;
+    entries.push({ name: entry.name, kind: entry.isDirectory() ? 'directory' : 'file' });
+  }
+  return entries.sort(byName);
+});
+
+const fileBytes = (root: string, name: string) => Effect.acquireUseRelease(
+  Effect.flatMap(locate(root, name, 'file'), path => storage(() => openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK))),
+  readBounded,
+  fd => Effect.ignore(storage(() => closeSync(fd))),
+);
+
+const directoryEntries = (root: string, name: string) => Effect.acquireUseRelease(
+  Effect.flatMap(locate(root, name, 'directory'), path => storage(() => opendirSync(path))),
+  readEntries,
+  dir => Effect.ignore(storage(() => dir.closeSync())),
+);
+
+const currentDigest = Effect.fnUntraced(function* (root: string, key: string) {
+  const colon = key.indexOf(':'), kind = key.slice(0, colon), path = yield* repoPath(key.slice(colon + 1));
+  return kind === 'file' ? hash(yield* fileBytes(root, path)) : directoryDigest(yield* directoryEntries(root, path));
+});
+
+export const changedObservationEffect = Effect.fnUntraced(function* (root: string, observations: ObservationDigests = {}) {
+  for (const [key, digest] of Object.entries(observations)) {
+    const current = yield* Effect.result(currentDigest(root, key));
+    if (Result.isFailure(current) || current.success !== digest) return key.slice(key.indexOf(':') + 1);
+  }
+  return undefined;
+});
 
 export function changedObservation(root: string, observations: ObservationDigests = {}) {
   return Effect.runSync(changedObservationEffect(root, observations));
 }
 
 export function createInspection(root: string, scope: string, accepted: ObservationDigests = {}) {
-  const observations = { ...accepted };
+  const observations: Record<string, string> = { ...accepted };
   let records = Object.keys(observations).length, calls = 0, bytes = 0;
-  function checkedPath(name: string) {
-    if (++calls > INSPECTION_CALL_LIMIT) throw new Error('Inspection call budget exhausted');
-    const path = repoPath(name);
-    if (scope !== '.' && path !== scope && !path.startsWith(scope + '/')) throw new Error('Path is outside the inspection scope');
+
+  const checkedPath = Effect.fnUntraced(function* (name: string) {
+    if (++calls > INSPECTION_CALL_LIMIT) return yield* refuse('Inspection call budget exhausted');
+    const path = yield* repoPath(name);
+    if (scope !== '.' && path !== scope && !path.startsWith(scope + '/')) return yield* refuse('Path is outside the inspection scope');
     return path;
-  }
-  function remember(kind: PathKind, path: string, digest: string, cost: number) {
+  });
+  const remember = Effect.fnUntraced(function* (kind: PathKind, path: string, digest: string, cost: number) {
     bytes += cost;
-    if (bytes > BYTE_BUDGET) throw new Error('Inspection byte budget exhausted');
+    if (bytes > BYTE_BUDGET) return yield* refuse('Inspection byte budget exhausted');
     const key = `${kind}:${path}`;
     if (!Object.hasOwn(observations, key)) {
-      if (records >= RECORD_LIMIT) throw new Error('Run inspection evidence budget exhausted; start with a narrower scope');
+      if (records >= RECORD_LIMIT) return yield* refuse('Run inspection evidence budget exhausted; start with a narrower scope');
       observations[key] = digest;
       records++;
     } else if (observations[key] !== digest) {
-      throw new Error(`Inspected evidence changed: ${path}`);
+      return yield* refuse(`Inspected evidence changed: ${path}`);
     }
-  }
-  function read(path: string) {
-    const data = Effect.runSync(file(root, path));
-    if (data.includes(0)) throw new Error('Expected a UTF-8 text file');
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
-    remember('file', path, hash(data), data.length);
+  });
+  const readText = Effect.fnUntraced(function* (path: string) {
+    const data = yield* fileBytes(root, path);
+    const notText = refuse('Expected a UTF-8 text file');
+    if (data.includes(0)) return yield* notText;
+    const text = yield* Effect.try({ try: () => new TextDecoder('utf-8', { fatal: true }).decode(data), catch: () => notText });
+    yield* remember('file', path, hash(data), data.length);
     return text;
-  }
-  return {
-    observations,
-    tools: {
-      readFile(name: string) {
-        const path = checkedPath(name);
-        return { path, text: read(path) };
-      },
-      listDir(name: string) {
-        const path = checkedPath(name), entries = Effect.runSync(directory(root, path));
-        remember('directory', path, directoryDigest(entries), Buffer.byteLength(JSON.stringify(entries)));
-        return { path, entries };
-      },
-      searchText(name: string, query: string) {
-        const path = checkedPath(name);
-        if (typeof query !== 'string' || !query.trim() || query.length > 256 || /[\r\n]/.test(query)) throw new Error('Expected a nonempty literal query (≤256 characters) on one line');
-        const matches = [];
-        const lines = read(path).split(/\r?\n/);
-        for (let i = 0; i < lines.length; i++) {
-          const offset = lines[i].indexOf(query);
-          if (offset < 0) continue;
-          if (matches.length === 20) return { path, matches, truncated: true };
-          const start = Math.max(0, offset - 80);
-          matches.push({ line: i + 1, excerpt: lines[i].slice(start, start + 400) });
-        }
-        return { path, matches, truncated: false };
-      },
-    },
+  });
+
+  const readFile = Effect.fn('inspection.readFile')(function* (name: string) {
+    const path = yield* checkedPath(name);
+    return { path, text: yield* readText(path) };
+  });
+  const listDir = Effect.fn('inspection.listDir')(function* (name: string) {
+    const path = yield* checkedPath(name);
+    const entries = yield* directoryEntries(root, path);
+    yield* remember('directory', path, directoryDigest(entries), Buffer.byteLength(JSON.stringify(entries)));
+    return { path, entries };
+  });
+  const searchText = Effect.fn('inspection.searchText')(function* (name: string, query: string) {
+    const path = yield* checkedPath(name);
+    if (!isSearchQuery(query)) return yield* refuse('Expected a nonempty literal query (≤256 characters) on one line');
+    const lines = (yield* readText(path)).split(/\r?\n/);
+    const matches: { line: number; excerpt: string }[] = [];
+    for (const [index, line] of lines.entries()) {
+      const offset = line.indexOf(query);
+      if (offset < 0) continue;
+      if (matches.length === SEARCH_MATCH_LIMIT) return { path, matches, truncated: true };
+      const start = Math.max(0, offset - SEARCH_EXCERPT_LEAD);
+      matches.push({ line: index + 1, excerpt: line.slice(start, start + SEARCH_EXCERPT_LENGTH) });
+    }
+    return { path, matches, truncated: false };
+  });
+
+  const tools: Inspection = {
+    readFile: name => Effect.runSync(readFile(name)),
+    listDir: name => Effect.runSync(listDir(name)),
+    searchText: (name, query) => Effect.runSync(searchText(name, query)),
   };
+  return { observations, tools };
 }

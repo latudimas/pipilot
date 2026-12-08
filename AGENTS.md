@@ -26,12 +26,19 @@
 - Prefer these files over web results or other copies of Effect.
 - Treat these files as read-only. Import from `effect` as usual, never from `node_modules/effect/src/`.
 - If the paths are missing, run `npm ci`.
+- Decode untrusted data (worker replies, stored state, artifacts) with `Schema`. Do not hand-write validators or cast parsed JSON.
+- Fail with the tagged errors in `lib/errors.ts`. Do not throw or fail with plain `Error`.
+- Write reusable effectful functions with `Effect.fn` or `Effect.fnUntraced`, not functions that return `Effect.gen`.
+- Use `Predicate` for runtime type checks and `DateTime` or `Clock` for time.
+- Keep `Effect.runSync` and `Effect.runPromise` at boundaries: the exported sync and Promise wrappers, Pi tools, and the command handler.
 
 ## Where to work
 
 - `extension.ts`: `/pipilot` commands and Pi integration.
-- `lib/run.ts`: workflow transitions, SQLite journal, artifacts, and resume.
-- `lib/contract.ts`: worker reply parsing and plan validation.
+- `lib/run.ts`: workflow transitions, artifacts, resume, and the `StageWorker` and `RunObserver` services.
+- `lib/journal.ts`: SQLite journal access, the writer lock, and schemas for stored run state.
+- `lib/contract.ts`: worker reply schemas and plan validation.
+- `lib/errors.ts`: tagged errors shared by all modules.
 - `lib/inspection.ts` and `lib/worker.ts`: scoped file access and isolated Pi workers.
 - `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs.
 
