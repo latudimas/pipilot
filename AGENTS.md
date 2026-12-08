@@ -1,0 +1,41 @@
+# PiPilot agent guide
+
+## Scope
+
+PiPilot is a design-only extension for Pi. It turns a brief and explicitly provided evidence into a validated, reviewed plan. Do not add implementation, shell execution, or workspace write tools as part of planning. Keep repository inspection opt-in, read-only, and limited to the authorized directory.
+
+## Code conventions
+
+- Use strict TypeScript **7.0.2**. Do not write or introduce `any` types. Use `unknown` and narrow untrusted data at the boundary.
+- Keep TypeScript source and tests comment-free. Use descriptive names; put explanations in docs.
+- Keep the extension runnable as native, erasable TypeScript without a build step. Do not add `scripts/`, `vendor/`, or custom check tooling. On the Effect branch, import the pinned npm dependency directly instead of bundling it.
+- Keep changes scoped. Update tests and user-facing docs when behavior changes.
+
+## Where to work
+
+- `extension.ts`: `/pipilot` commands and Pi integration.
+- `lib/run.ts`: workflow transitions, SQLite journal, artifacts, and resume.
+- `lib/contract.ts`: worker reply parsing and plan validation.
+- `lib/inspection.ts` and `lib/worker.ts`: scoped file access and isolated Pi workers.
+- `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs.
+
+## Journal invariants
+
+Each run has its own SQLite journal and artifact directory. `events.seq` is a SQLite-assigned integer within that run; the run ID is a UUID. For same-run updates, acquire the writer lock before reading the checkpoint and keep it through the stage commit. Cancellation must release the lock without spending a retry, and resume must preserve accepted work. If adding parallel workers within a run, have them return results to a controller that validates and merges them; a unique sequence number alone does not prevent lost updates.
+
+## Verification
+
+Use Node 22.19+ with `node:sqlite` and Pi 1.8.0 on `PATH`.
+
+```sh
+npm ci
+npm run typecheck
+npm test
+node test/pi-smoke.ts
+```
+
+The smoke test uses a temporary Pi profile and a loopback model fixture. Do not use live model calls for routine verification or benchmarks. For a runtime-only Effect checkout, use `npm ci --omit=dev` before loading the extension.
+
+## Git
+
+Check the current branch and follow the operator’s instructions on pushing and merging. `plain-ts` is the pre-Effect backup; do not move it. Keep changes for an open PR on its head branch unless asked otherwise.
