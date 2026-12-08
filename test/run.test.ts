@@ -7,10 +7,12 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { advance, start, status } from '../lib/run.ts';
-import { parseReply, validatePlan, type Plan, type Question, type WorkerStage } from '../lib/contract.ts';
+import { parseReply, validatePlan, type LegacyPlan, type Plan, type Question, type WorkerStage } from '../lib/contract.ts';
 
-const plan: Plan = { requirements: [{id:'R1',text:'Keep drafts'}], units:[{id:'save', summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reopen the app and read the same draft']}] };
+const plan: Plan = { requirements: [{id:'R1',text:'Keep drafts'}], invariants: [{id:'INV1',text:'A saved draft is never lost'}], units:[{id:'save', summary:'Persist drafts',requires:['R1'],invariants:['INV1'],scope:['src/drafts'],dependsOn:[],checks:['Reopen the app and read the same draft']}] };
 const synthesis = JSON.stringify({design:'Store drafts locally.',plan});
+const legacyPlan: LegacyPlan = { requirements: plan.requirements, units:[{id:'save', summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reopen the app and read the same draft']}] };
+const legacySynthesis = JSON.stringify({design:'Store drafts locally.',plan:legacyPlan});
 const intake = (questions: Question[] = []) => JSON.stringify({ requirements: plan.requirements, questions });
 const review = (verdict: string) => JSON.stringify({verdict,report:'R1: check persistence on reopen.'});
 const defaults: Partial<Record<WorkerStage, string>> = { intake: intake(), synthesize: synthesis, review: review('approve') };
@@ -253,7 +255,7 @@ test('changing accepted research prevents synthesis on resume',async t=>{
 
 test('legacy draft runs still use their frozen prompts and revision route',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
-  const {dir,id: _id,reviewContract: _reviewContract,...current}=status(cwd,id);
+  const {dir,id: _id,reviewContract: _reviewContract,planContract: _planContract,...current}=status(cwd,id);
   const oldPack=JSON.stringify({shared:'old shared',draft:'old draft',review:'old review'});
   writeFileSync(join(dir,'prompts.json'),oldPack);
   const state={...current,stage:'draft',files:{...current.files,'prompts.json':createHash('sha256').update(oldPack).digest('hex')}};
@@ -263,10 +265,29 @@ test('legacy draft runs still use their frozen prompts and revision route',async
   const result=await advance(cwd,id,({stage,system})=>{
     stages.push(stage);
     assert.equal(system,`old shared\nold ${stage}`);
-    return stage==='draft'?synthesis:review(stages.length===2?'revise':'approve');
+    return stage==='draft'?legacySynthesis:review(stages.length===2?'revise':'approve');
   });
   assert.equal(result.stage,'ready',result.note);
   assert.deepEqual(stages,['draft','review','draft','review']);
+});
+
+test('runs snapshotted before the plan contract accept their legacy plan shape',async t=>{
+  const cwd=workspace(t),id=start(cwd,'brief.md');
+  const {dir,id: _id,planContract: _planContract,...current}=status(cwd,id);
+  const db=new DatabaseSync(join(dir,'journal.sqlite'));
+  try { db.prepare('UPDATE events SET state=? WHERE seq=1').run(JSON.stringify(current)); } finally { db.close(); }
+  const result=await advance(cwd,id,({stage,input})=>{
+    if(stage==='review')assert.deepEqual(input.plan,legacyPlan);
+    return stage==='synthesize'?legacySynthesis:happyPath(stage);
+  });
+  assert.equal(result.stage,'ready',result.note);
+});
+
+test('new runs reject a plan without invariants or write scopes',async t=>{
+  const cwd=workspace(t),id=start(cwd,'brief.md');
+  const result=await advance(cwd,id,({stage})=>stage==='synthesize'?legacySynthesis:happyPath(stage));
+  assert.equal(result.stage,'synthesize');
+  assert.match(result.note,/Invalid worker result/);
 });
 
 for (const [label,text,stage] of [
@@ -293,4 +314,21 @@ for(const [label,corrupt] of Object.entries({
   cycle:{...plan,units:[{...unit,dependsOn:['save']}]}, dangling:{...plan,units:[{...unit,dependsOn:['other']}]},
   uncovered:{...plan,requirements:[...plan.requirements,{id:'R2',text:'Other'}]}, missingCheck:{...plan,units:[{...unit,checks:[]}]},
   duplicate:{...plan,units:[unit,unit]}, unknownRequirement:{...plan,units:[{...unit,requires:['Rx']}]},
+  unknownInvariant:{...plan,units:[{...unit,invariants:['INVx']}]}, unmappedInvariant:{...plan,units:[{...unit,invariants:[]}]},
+  duplicateInvariant:{...plan,invariants:[...plan.invariants,...plan.invariants]}, emptyScope:{...plan,units:[{...unit,scope:[]}]},
+  escapingScope:{...plan,units:[{...unit,scope:['../src']}]}, trailingSlashScope:{...plan,units:[{...unit,scope:['src/']}]},
+  sameScope:{...plan,units:[unit,{...unit,id:'load'}]},
+  nestedScope:{...plan,units:[unit,{...unit,id:'load',scope:['src/drafts/load.ts']}]},
 } satisfies Record<string, Plan>))test(`reject invalid plan: ${label}`,()=>assert.throws(()=>validatePlan(corrupt),/Invalid worker result/));
+
+test('overlapping write scopes name both units',()=>assert.throws(
+  ()=>validatePlan({...plan,units:[unit,{...unit,id:'load',scope:['src/drafts/load.ts']}]}),
+  /units save and load share write scope src\/drafts \/ src\/drafts\/load\.ts/,
+));
+
+for(const [label,valid] of Object.entries({
+  disjointScopes:{...plan,units:[unit,{...unit,id:'load',scope:['src/drafts-legacy']}]},
+  directlyOrdered:{...plan,units:[unit,{...unit,id:'load',dependsOn:['save']}]},
+  transitivelyOrdered:{...plan,units:[unit,{...unit,id:'index',scope:['src/index.ts'],dependsOn:['save']},{...unit,id:'load',dependsOn:['index']}]},
+  noInvariants:{...plan,invariants:[],units:[{...unit,invariants:[]}]},
+} satisfies Record<string, Plan>))test(`accept valid plan: ${label}`,()=>validatePlan(valid));

@@ -62,7 +62,7 @@ Tool results are sent to the selected model. Grant only the directory you want t
   BLOCKED.md       # first recorded blocker, later ones in blockers/
 ```
 
-The controller validates unique IDs, dependency references, acyclicity, nonempty checks, and requirement coverage before spending a review call. The reviewer judges whether the requirements and checks actually address the brief. `ready` means *reviewed design*, not proven correctness or passing implementation tests.
+The controller validates unique IDs, dependency references, acyclicity, nonempty checks, and requirement coverage before spending a review call. Plans also list invariants, the properties that must never break, optionally tagged `security`. Each unit names the invariants it upholds and its write `scope`: the workspace-relative files or directories it changes. Every invariant must be upheld by at least one unit. Two units with overlapping scopes (the same path, or one nested inside the other) must be ordered through `dependsOn`, so a later implementer never has two independent units writing the same files. Runs started before this contract keep their original plan shape. The reviewer judges whether the requirements and checks actually address the brief. `ready` means *reviewed design*, not proven correctness or passing implementation tests.
 
 - **Model error or malformed JSON:** stops at that stage. Use `resume` for one more attempt. A second failure blocks that stage. Provider/client retries may occur within a model call.
 - **Finding rejected:** re-explore only that question with the discrepancy notes and cross-check its new findings. One re-exploration is allowed per question. A failed cross-check call instead resumes at that finding without repeating exploration.

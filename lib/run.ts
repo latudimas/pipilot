@@ -7,7 +7,8 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 import * as Schema from 'effect/Schema';
 import {
-  CrossCheckReply, ExploreReply, IntakeReply, isWorkerStage, parseStageResultEffect, Plan,
+  CrossCheckReply, ExploreReply, IntakeReply, isWorkerStage, LegacyPlan, parseStageResultEffect, Plan,
+  type AnyPlan,
   type DesignReply, type Finding, type Question, type Requirement, type StageResult, type WorkerStage,
 } from './contract.ts';
 import { InvalidInput, InvalidWorkerResult, JournalCorrupt, StaleRun, storage, workerCall, type WorkerFailed } from './errors.ts';
@@ -33,7 +34,7 @@ export interface WorkerInput extends Omit<InputSnapshot, 'evidence'> {
   readonly researchQuestions?: ReadonlyArray<Question>;
   readonly previous?: DesignReply & { readonly feedback: string };
   readonly design?: string;
-  readonly plan?: Plan;
+  readonly plan?: AnyPlan;
 }
 export interface StageRequest {
   readonly stage: WorkerStage;
@@ -68,7 +69,7 @@ const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_ATTEMPTS = 2, MAX_EXPLORATIONS = 2, MAX_SUPPLEMENTS = 2;
 const MAX_EVIDENCE_FILES = 8, MAX_TOTAL_EVIDENCE_FILES = 16;
 const SOURCE_LIMIT = 64 * 1024, INPUT_LIMIT = 96 * 1024, SUPPLEMENTED_INPUT_LIMIT = 192 * 1024, NOTE_LIMIT = 500;
-const REVIEW_CONTRACT = 2;
+const REVIEW_CONTRACT = 2, PLAN_CONTRACT = 2;
 const promptFiles = { shared: 'shared', intake: 'intake', explore: 'explore', cross_check: 'cross-check', synthesize: 'synthesize', review: 'review' };
 const inspectedStages: ReadonlySet<WorkerStage> = new Set(['explore', 'cross_check', 'review']);
 
@@ -140,6 +141,8 @@ const readExplore = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(Explo
 const readCrossCheck = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(CrossCheckReply)));
 const readAccepted = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(AcceptedResearch)));
 const readPlan = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(Plan)));
+const readLegacyPlan = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(LegacyPlan)));
+const legacyPlan = (state: JournalState) => state.planContract !== PLAN_CONTRACT;
 
 const researchPath = ({ question, attempt }: ResearchCursor) => `research/q${question + 1}/a${attempt}`;
 const acceptedPath = (question: number) => `research/q${question + 1}/accepted.json`;
@@ -147,10 +150,11 @@ const checkPath = (cursor: ResearchCursor, finding: number) => `${researchPath(c
 const activeInput = (state: JournalState, contents: Artifacts) => readInput(contents, state.inputSnapshot ?? 'input.json');
 const staleNote = ({ stale, source = 'artifact' }: StaleCheck) => `Changed or missing ${source}: ${stale}. Start a new run.`;
 
-const designArtifacts = Effect.fnUntraced(function* (contents: Artifacts, revision: number) {
+const designArtifacts = Effect.fnUntraced(function* (state: JournalState, contents: Artifacts, revision: number) {
+  const path = `r${revision}/plan.json`;
   const design: DesignReply = {
     design: yield* artifactText(contents, `r${revision}/design.md`),
-    plan: yield* readPlan(contents, `r${revision}/plan.json`),
+    plan: legacyPlan(state) ? yield* readLegacyPlan(contents, path) : yield* readPlan(contents, path),
   };
   return design;
 });
@@ -211,12 +215,12 @@ const stageInput = Effect.fnUntraced(function* (stage: WorkerStage, state: Journ
     const researchQuestions = state.reviewContract === REVIEW_CONTRACT
       ? (yield* researchTasks(state, contents)).map(task => task.question)
       : undefined;
-    const input: WorkerInput = { ...snapshot, ...(yield* designArtifacts(contents, revision)), ...(researchQuestions && { researchQuestions }) };
+    const input: WorkerInput = { ...snapshot, ...(yield* designArtifacts(state, contents, revision)), ...(researchQuestions && { researchQuestions }) };
     return input;
   }
   if (stage === 'draft' || stage === 'synthesize') {
     const previous = revision > 1
-      ? { previous: { ...(yield* designArtifacts(contents, revision - 1)), feedback: yield* artifactText(contents, `r${revision - 1}/REVIEW.md`) } }
+      ? { previous: { ...(yield* designArtifacts(state, contents, revision - 1)), feedback: yield* artifactText(contents, `r${revision - 1}/REVIEW.md`) } }
       : {};
     if (stage === 'draft') return { ...snapshot, ...previous };
     const { requirements } = yield* readIntake(contents, 'intake.json');
@@ -418,7 +422,7 @@ export const startEffect = Effect.fn('start')(function* (
     'prompts.json': yield* writeAtomic(dir, 'prompts.json', json(yield* readPromptPack)),
   };
   const created: JournalState = {
-    stage: 'intake', revision: 1, failures: 0, reviewContract: REVIEW_CONTRACT, files, note: 'Brief and prompt pack snapshotted',
+    stage: 'intake', revision: 1, failures: 0, reviewContract: REVIEW_CONTRACT, planContract: PLAN_CONTRACT, files, note: 'Brief and prompt pack snapshotted',
   };
   yield* withJournal(dir, false, db => Effect.andThen(createJournal(db), recordState(db, 'created', created)));
   return id;
@@ -491,7 +495,10 @@ const prepareWorker = Effect.fnUntraced(function* (stage: WorkerStage, root: str
 const workerReply = Effect.fn('workerReply')(function* (request: StageRequest, state: JournalState, contents: Artifacts) {
   const worker = yield* StageWorker;
   const text = yield* worker.run(request);
-  const reply = yield* parseStageResultEffect(text, request.stage, { legacyReview: state.reviewContract !== REVIEW_CONTRACT });
+  const reply = yield* parseStageResultEffect(text, request.stage, {
+    legacyReview: state.reviewContract !== REVIEW_CONTRACT,
+    legacyPlan: legacyPlan(state),
+  });
   if (reply.stage === 'review' && 'questions' in reply.result && reply.result.questions?.length) {
     const used = new Set((yield* researchTasks(state, contents)).map(task => task.question.id));
     if (reply.result.questions.some(question => used.has(question.id))) {

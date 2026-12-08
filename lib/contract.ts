@@ -4,7 +4,7 @@ import * as Schema from 'effect/Schema';
 import { InvalidWorkerResult } from './errors.ts';
 
 export const MAX_QUESTIONS = 8, MAX_FINDINGS = 4;
-const MAX_REPLY_BYTES = 256 * 1024, MAX_EXPLORATION_BYTES = 16 * 1024, MAX_MISSING_PATHS = 8, MAX_PLAN_ENTRIES = 200;
+const MAX_REPLY_BYTES = 256 * 1024, MAX_EXPLORATION_BYTES = 16 * 1024, MAX_MISSING_PATHS = 8, MAX_PLAN_ENTRIES = 200, MAX_UNIT_SCOPE = 32;
 
 export const WorkerStage = Schema.Literals(['intake', 'explore', 'cross_check', 'synthesize', 'draft', 'review']);
 export type WorkerStage = typeof WorkerStage.Type;
@@ -32,16 +32,30 @@ const Questions = Schema.Array(Question).check(
   Schema.makeFilter(questions => new Set(questions.map(normalizedQuestion)).size === questions.length || 'expected unique questions'),
 );
 
-const PlanUnit = Schema.Struct({
+const EvidencePath = boundedText(512).check(Schema.makeFilter(path =>
+  (!/[\\:\x00-\x1f\x7f]/.test(path) && path.split('/').every(part => part !== '' && part !== '.' && part !== '..'))
+  || 'expected a workspace-relative path'));
+
+const LegacyPlanUnit = Schema.Struct({
   id: Identifier,
   summary: Text,
   requires: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isUnique()),
   dependsOn: Schema.Array(Schema.String).check(Schema.isUnique()),
   checks: UniqueTexts.check(Schema.isMinLength(1)),
 });
+type LegacyPlanUnit = typeof LegacyPlanUnit.Type;
+
+export const Invariant = Schema.Struct({ id: Identifier, text: Text, security: Schema.optionalKey(Schema.Boolean) });
+export type Invariant = typeof Invariant.Type;
+
+const PlanUnit = Schema.Struct({
+  ...LegacyPlanUnit.fields,
+  invariants: Schema.Array(Schema.String).check(Schema.isUnique()),
+  scope: Schema.Array(EvidencePath).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_UNIT_SCOPE), Schema.isUnique()),
+});
 export type PlanUnit = typeof PlanUnit.Type;
 
-function dependencyCycle(units: ReadonlyArray<PlanUnit>) {
+function dependencyCycle(units: ReadonlyArray<LegacyPlanUnit>) {
   const dependencies = new Map(units.map(unit => [unit.id, unit.dependsOn]));
   const active = new Set<string>(), done = new Set<string>();
   const visit = (id: string): string | undefined => {
@@ -63,7 +77,7 @@ function dependencyCycle(units: ReadonlyArray<PlanUnit>) {
   return undefined;
 }
 
-function planGraphIssue(plan: { readonly requirements: ReadonlyArray<Requirement>; readonly units: ReadonlyArray<PlanUnit> }) {
+function legacyPlanIssue(plan: { readonly requirements: ReadonlyArray<Requirement>; readonly units: ReadonlyArray<LegacyPlanUnit> }) {
   const requirementIds = new Set(plan.requirements.map(requirement => requirement.id));
   const unitIds = new Set(plan.units.map(unit => unit.id));
   for (const unit of plan.units) {
@@ -79,11 +93,74 @@ function planGraphIssue(plan: { readonly requirements: ReadonlyArray<Requirement
   return cycle === undefined || `dependency cycle at ${cycle}`;
 }
 
+function ancestry(units: ReadonlyArray<PlanUnit>) {
+  const dependencies = new Map(units.map(unit => [unit.id, unit.dependsOn]));
+  const ancestors = new Map<string, ReadonlySet<string>>();
+  const collect = (id: string): ReadonlySet<string> => {
+    const known = ancestors.get(id);
+    if (known) return known;
+    const found = new Set<string>();
+    for (const dependency of dependencies.get(id) ?? []) {
+      found.add(dependency);
+      for (const ancestor of collect(dependency)) found.add(ancestor);
+    }
+    ancestors.set(id, found);
+    return found;
+  };
+  for (const unit of units) collect(unit.id);
+  return ancestors;
+}
+
+const scopesOverlap = (left: string, right: string) => {
+  const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left];
+  return longer === shorter || longer.startsWith(shorter + '/');
+};
+
+function writeScopeConflict(units: ReadonlyArray<PlanUnit>) {
+  const ancestors = ancestry(units);
+  for (const [index, left] of units.entries()) {
+    for (const right of units.slice(index + 1)) {
+      if (ancestors.get(left.id)?.has(right.id) || ancestors.get(right.id)?.has(left.id)) continue;
+      for (const leftScope of left.scope) {
+        const shared = right.scope.find(rightScope => scopesOverlap(leftScope, rightScope));
+        if (shared !== undefined) {
+          return `units ${left.id} and ${right.id} share write scope ${leftScope} / ${shared} without a dependsOn path`;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function planIssue(plan: {
+  readonly requirements: ReadonlyArray<Requirement>;
+  readonly invariants: ReadonlyArray<Invariant>;
+  readonly units: ReadonlyArray<PlanUnit>;
+}) {
+  const graphIssue = legacyPlanIssue(plan);
+  if (graphIssue !== true) return graphIssue;
+  const invariantIds = new Set(plan.invariants.map(invariant => invariant.id));
+  for (const unit of plan.units) {
+    const unknownInvariant = unit.invariants.find(id => !invariantIds.has(id));
+    if (unknownInvariant !== undefined) return `unit ${unit.id} upholds unknown invariant ${unknownInvariant}`;
+  }
+  const upheld = new Set(plan.units.flatMap(unit => unit.invariants));
+  const unmapped = plan.invariants.find(invariant => !upheld.has(invariant.id));
+  if (unmapped) return `invariant ${unmapped.id} is not upheld by any unit`;
+  return writeScopeConflict(plan.units) ?? true;
+}
+
+export const LegacyPlan = Schema.Struct({ requirements: Requirements, units: Schema.Array(LegacyPlanUnit).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PLAN_ENTRIES), uniqueIds<LegacyPlanUnit>()) })
+  .check(Schema.makeFilter(legacyPlanIssue));
+export type LegacyPlan = typeof LegacyPlan.Type;
+
 export const Plan = Schema.Struct({
   requirements: Requirements,
+  invariants: Schema.Array(Invariant).check(Schema.isMaxLength(MAX_PLAN_ENTRIES), uniqueIds<Invariant>()),
   units: Schema.Array(PlanUnit).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PLAN_ENTRIES), uniqueIds<PlanUnit>()),
-}).check(Schema.makeFilter(planGraphIssue));
+}).check(Schema.makeFilter(planIssue));
 export type Plan = typeof Plan.Type;
+export type AnyPlan = Plan | LegacyPlan;
 
 const Citation = Schema.Struct({ path: Text, quote: Text });
 export const Finding = Schema.Struct({ text: Text, citations: Schema.Array(Citation), assumptions: UniqueTexts, gaps: UniqueTexts });
@@ -103,11 +180,9 @@ export const CrossCheckReply = Schema.Struct({ verdict: Schema.Literals(['accept
 export type CrossCheckReply = typeof CrossCheckReply.Type;
 
 export const DesignReply = Schema.Struct({ design: Text, plan: Plan });
-export type DesignReply = typeof DesignReply.Type;
+export const LegacyDesignReply = Schema.Struct({ design: Text, plan: LegacyPlan });
+export type DesignReply = typeof DesignReply.Type | typeof LegacyDesignReply.Type;
 
-const EvidencePath = boundedText(512).check(Schema.makeFilter(path =>
-  (!/[\\:\x00-\x1f\x7f]/.test(path) && path.split('/').every(part => part !== '' && part !== '.' && part !== '..'))
-  || 'expected a workspace-relative path'));
 const MissingPaths = Schema.Array(EvidencePath).check(Schema.isUnique(), Schema.isMaxLength(MAX_MISSING_PATHS));
 const Absent = Schema.optionalKey(Schema.Never);
 const EvidenceRequest = { report: Text, questions: Schema.optionalKey(Questions), missingPaths: Schema.optionalKey(MissingPaths) };
@@ -137,17 +212,18 @@ const decodeIntake = Schema.decodeUnknownEffect(IntakeReply);
 const decodeExplore = Schema.decodeUnknownEffect(ExploreReply);
 const decodeCrossCheck = Schema.decodeUnknownEffect(CrossCheckReply);
 const decodeDesign = Schema.decodeUnknownEffect(DesignReply);
+const decodeLegacyDesign = Schema.decodeUnknownEffect(LegacyDesignReply);
 const decodeReview = Schema.decodeUnknownEffect(CurrentReviewReply);
 const decodeLegacyReview = Schema.decodeUnknownEffect(LegacyReviewReply);
 const decodePlan = Schema.decodeUnknownEffect(Plan);
 const asWorkerResult = Effect.mapError((error: Schema.SchemaError) => InvalidWorkerResult.because(error.message));
 
-export interface ParseOptions { readonly legacyReview?: boolean }
+export interface ParseOptions { readonly legacyReview?: boolean; readonly legacyPlan?: boolean }
 
 export const parseStageResultEffect = Effect.fn('parseStageResult')(function* (
   text: unknown,
   stage: WorkerStage,
-  { legacyReview = false }: ParseOptions = {},
+  { legacyReview = false, legacyPlan = false }: ParseOptions = {},
 ): Effect.fn.Return<StageResult, InvalidWorkerResult> {
   if (!Predicate.isString(text) || Buffer.byteLength(text) > MAX_REPLY_BYTES) {
     return yield* InvalidWorkerResult.because('missing or oversized response');
@@ -168,7 +244,7 @@ export const parseStageResultEffect = Effect.fn('parseStageResult')(function* (
       return { stage, result: yield* asWorkerResult(decodeCrossCheck(decoded)) };
     case 'synthesize':
     case 'draft':
-      return { stage, result: yield* asWorkerResult(decodeDesign(decoded)) };
+      return { stage, result: legacyPlan ? yield* asWorkerResult(decodeLegacyDesign(decoded)) : yield* asWorkerResult(decodeDesign(decoded)) };
     case 'review':
       return { stage, result: legacyReview ? yield* asWorkerResult(decodeLegacyReview(decoded)) : yield* asWorkerResult(decodeReview(decoded)) };
   }

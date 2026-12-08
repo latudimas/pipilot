@@ -62,6 +62,7 @@ export const JournalState = Schema.Struct({
   files: Digests,
   note: Schema.String,
   reviewContract: Schema.optionalKey(Count),
+  planContract: Schema.optionalKey(Count),
   observations: Schema.optionalKey(Digests),
   cursor: Schema.optionalKey(ResearchCursor),
   followups: Schema.optionalKey(Schema.Array(ResearchTask)),

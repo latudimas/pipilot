@@ -22,7 +22,7 @@ const fixtures: Partial<Record<WorkerStage, object>> = {
   intake:{requirements,questions},
   explore:{findings:[{text:'Use local storage',citations:[{path:'src/storage.txt',quote:'Store drafts locally.'}],assumptions:[],gaps:[]}]},
   cross_check:{verdict:'accept',notes:'Verified locally'},
-  synthesize:{design:'Keep drafts in local storage',plan:{requirements,units:[{id:'save',summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reopen and read saved draft']}] }},
+  synthesize:{design:'Keep drafts in local storage',plan:{requirements,invariants:[],units:[{id:'save',summary:'Persist drafts',requires:['R1'],invariants:[],scope:['src/storage.ts'],dependsOn:[],checks:['Reopen and read saved draft']}] }},
   review:{verdict:'approve',report:'Checks cover restart'},
 };
 const reply = (stage: WorkerStage) => JSON.stringify(fixtures[stage] ?? assert.fail(`Unexpected stage: ${stage}`));

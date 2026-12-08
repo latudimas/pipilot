@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { status } from '../lib/run.ts';
 
-const plan = {requirements:[{id:'R1',text:'Keep drafts'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],dependsOn:[],checks:['Draft survives reload']}]};
+const plan = {requirements:[{id:'R1',text:'Keep drafts'}],invariants:[{id:'INV1',text:'A saved draft is never lost'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],invariants:['INV1'],scope:['src/drafts'],dependsOn:[],checks:['Draft survives reload']}]};
 const tool = (name: string, args: Record<string, string>) => ({name,arguments:JSON.stringify(args)});
 interface FixtureRequest {
   messages: { role: string; content: unknown }[];

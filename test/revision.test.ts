@@ -8,7 +8,7 @@ import { parseReply, type Finding, type IntakeReply, type Question, type WorkerS
 import { advance, start, status, type Worker } from '../lib/run.ts';
 
 const requirements = [{id:'R1',text:'Retain drafts'}];
-const plan = { requirements, units:[{id:'save',summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reload a saved draft']}] };
+const plan = { requirements, invariants: [], units:[{id:'save',summary:'Persist drafts',requires:['R1'],invariants:[],scope:['src/drafts.ts'],dependsOn:[],checks:['Reload a saved draft']}] };
 const draft = JSON.stringify({design:'Use local storage.',plan});
 const question = (id: string, text: string): Question => ({id,question:text,scope:'Draft storage and recovery'});
 const initial = question('Q1','Where is the draft stored?');
