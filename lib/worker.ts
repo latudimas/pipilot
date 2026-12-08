@@ -3,13 +3,16 @@ import {
   type ExtensionCommandContext, type ResourceLoader,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { Effect } from '../vendor/effect.mjs';
+import { attempt, attemptPromise } from './effect.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 
 const path = Type.String({ description: 'Workspace-relative path within the inspection scope' });
 const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {} });
 
-export async function inspectWithPi(ctx: ExtensionCommandContext, system: string, input: unknown, inspection: Inspection, signal: AbortSignal) {
-  if (!ctx.model) throw new Error('Select a model with /model first');
+function openSession(ctx: ExtensionCommandContext, system: string, inspection: Inspection, signal: AbortSignal) {
+  const model = ctx.model;
+  if (!model) throw new Error('Select a model with /model first');
   signal.throwIfAborted();
   const customTools = [
     defineTool({
@@ -52,29 +55,35 @@ export async function inspectWithPi(ctx: ExtensionCommandContext, system: string
     extendResources: () => {},
     reload: async () => {},
   };
-  const { session } = await createAgentSession({
-    cwd: ctx.cwd, agentDir: getAgentDir(), model: ctx.model, thinkingLevel: ctx.thinkingLevel,
+  return createAgentSession({
+    cwd: ctx.cwd, agentDir: getAgentDir(), model, thinkingLevel: ctx.thinkingLevel,
     tools: customTools.map(tool => tool.name), customTools, resourceLoader,
     sessionManager: SessionManager.inMemory(ctx.cwd),
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
   });
-  let calls = 0;
-  const abort = () => { void session.abort(); };
-  const unsubscribe = session.subscribe(event => {
-    if (event.type === 'tool_execution_start' && ++calls > INSPECTION_CALL_LIMIT) abort();
-  });
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    signal.throwIfAborted();
-    await session.prompt(JSON.stringify(input));
-    signal.throwIfAborted();
-    if (calls > INSPECTION_CALL_LIMIT) throw new Error('Inspection call budget exhausted; narrow the question or scope');
-    const response = session.messages.findLast(message => message.role === 'assistant');
-    if (response?.stopReason !== 'stop') throw new Error(response?.errorMessage || `Model call ended with ${response?.stopReason ?? 'no response'}`);
-    return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
-  } finally {
-    signal.removeEventListener('abort', abort);
-    unsubscribe();
-    session.dispose();
-  }
+}
+
+export function inspectWithPi(ctx: ExtensionCommandContext, system: string, input: unknown, inspection: Inspection, signal: AbortSignal) {
+  const program = Effect.acquireUseRelease(
+    attemptPromise(() => openSession(ctx, system, inspection, signal)),
+    ({ session }) => Effect.suspend(() => {
+      let calls = 0;
+      return Effect.acquireUseRelease(
+        attempt(() => session.subscribe(event => {
+          if (event.type === 'tool_execution_start' && ++calls > INSPECTION_CALL_LIMIT) void session.abort();
+        })),
+        () => attemptPromise(async () => {
+          signal.throwIfAborted();
+          await session.prompt(JSON.stringify(input));
+          if (calls > INSPECTION_CALL_LIMIT) throw new Error('Inspection call budget exhausted; narrow the question or scope');
+          const response = session.messages.findLast(message => message.role === 'assistant');
+          if (response?.stopReason !== 'stop') throw new Error(response?.errorMessage || `Model call ended with ${response?.stopReason ?? 'no response'}`);
+          return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
+        }),
+        unsubscribe => attempt(unsubscribe),
+      );
+    }),
+    ({ session }) => attempt(() => session.dispose()),
+  );
+  return Effect.runPromise(program, { signal });
 }

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { Effect, Result } from '../vendor/effect.mjs';
+import { attempt } from './effect.ts';
 
 const FILE_LIMIT = 64 * 1024, BYTE_BUDGET = 192 * 1024, RECORD_LIMIT = 128;
 export const INSPECTION_CALL_LIMIT = 24;
@@ -36,48 +38,59 @@ export function inspectionScope(root: string, name: string) {
 }
 
 function file(root: string, name: string) {
-  const path = locate(root, name, 'file');
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > FILE_LIMIT) throw new Error('Expected a regular text file ≤64 KiB');
-    const data = Buffer.alloc(FILE_LIMIT + 1);
-    let size = 0;
-    while (size < data.length) {
-      const n = readSync(fd, data, size, data.length - size, null);
-      if (!n) break;
-      size += n;
-    }
-    if (size > FILE_LIMIT) throw new Error('Expected a regular text file ≤64 KiB');
-    return data.subarray(0, size);
-  } finally { closeSync(fd); }
+  return Effect.acquireUseRelease(
+    attempt(() => openSync(locate(root, name, 'file'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)),
+    fd => attempt(() => {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > FILE_LIMIT) throw new Error('Expected a regular text file ≤64 KiB');
+      const data = Buffer.alloc(FILE_LIMIT + 1);
+      let size = 0;
+      while (size < data.length) {
+        const n = readSync(fd, data, size, data.length - size, null);
+        if (!n) break;
+        size += n;
+      }
+      if (size > FILE_LIMIT) throw new Error('Expected a regular text file ≤64 KiB');
+      return data.subarray(0, size);
+    }),
+    fd => attempt(() => closeSync(fd)),
+  );
 }
-function directory(root: string, name: string): DirectoryEntry[] {
-  const dir = opendirSync(locate(root, name, 'directory'));
-  try {
-    const entries: DirectoryEntry[] = [];
-    let scanned = 0;
-    for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
-      if (++scanned > 1000) throw new Error('Directory is too large to list; use a narrower path');
-      if (!visible(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
-      if (entries.length === 200) throw new Error('Directory is too large to list; use a narrower path');
-      entries.push({ name: entry.name, kind: entry.isDirectory() ? 'directory' : 'file' });
-    }
-    return entries.sort((a, b) => a.name < b.name ? -1 : Number(a.name !== b.name));
-  } finally { dir.closeSync(); }
+function directory(root: string, name: string) {
+  return Effect.acquireUseRelease(
+    attempt(() => opendirSync(locate(root, name, 'directory'))),
+    dir => attempt(() => {
+      const entries: DirectoryEntry[] = [];
+      let scanned = 0;
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        if (++scanned > 1000) throw new Error('Directory is too large to list; use a narrower path');
+        if (!visible(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
+        if (entries.length === 200) throw new Error('Directory is too large to list; use a narrower path');
+        entries.push({ name: entry.name, kind: entry.isDirectory() ? 'directory' : 'file' });
+      }
+      return entries.sort((a, b) => a.name < b.name ? -1 : Number(a.name !== b.name));
+    }),
+    dir => attempt(() => dir.closeSync()),
+  );
 }
 const directoryDigest = (entries: DirectoryEntry[]) => hash(JSON.stringify(entries));
 
 // Keys are controller-generated, never taken from a worker's claims or citations.
+export function changedObservationEffect(root: string, observations: ObservationDigests = {}) {
+  return Effect.gen(function* () {
+    for (const [key, digest] of Object.entries(observations)) {
+      const colon = key.indexOf(':'), kind = key.slice(0, colon), name = key.slice(colon + 1);
+      const current = yield* Effect.result(attempt(() => repoPath(name)).pipe(
+        Effect.flatMap(path => kind === 'file' ? Effect.map(file(root, path), hash) : Effect.map(directory(root, path), directoryDigest)),
+      ));
+      // Missing, moved, unreadable, or no longer safe observations are stale.
+      if (Result.isFailure(current) || current.success !== digest) return name;
+    }
+  });
+}
+
 export function changedObservation(root: string, observations: ObservationDigests = {}) {
-  for (const [key, digest] of Object.entries(observations)) {
-    const colon = key.indexOf(':'), kind = key.slice(0, colon), name = key.slice(colon + 1);
-    try {
-      const current = kind === 'file' ? hash(file(root, repoPath(name))) : directoryDigest(directory(root, repoPath(name)));
-      if (current === digest) continue;
-    } catch { /* missing, moved, unreadable, or no longer a safe path */ }
-    return name;
-  }
+  return Effect.runSync(changedObservationEffect(root, observations));
 }
 
 export function createInspection(root: string, scope: string, accepted: ObservationDigests = {}) {
@@ -102,7 +115,7 @@ export function createInspection(root: string, scope: string, accepted: Observat
     }
   }
   function read(path: string) {
-    const data = file(root, path);
+    const data = Effect.runSync(file(root, path));
     if (data.includes(0)) throw new Error('Expected a UTF-8 text file');
     const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
     remember('file', path, hash(data), data.length);
@@ -116,7 +129,7 @@ export function createInspection(root: string, scope: string, accepted: Observat
         return { path, text: read(path) };
       },
       listDir(name: string) {
-        const path = checkedPath(name), entries = directory(root, path);
+        const path = checkedPath(name), entries = Effect.runSync(directory(root, path));
         remember('directory', path, directoryDigest(entries), Buffer.byteLength(JSON.stringify(entries)));
         return { path, entries };
       },
