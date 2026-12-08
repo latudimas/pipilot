@@ -1,4 +1,13 @@
-Independently review the exact supplied design and plan against the original brief and evidence. If read-only inspection tools are available, inspect the relevant interfaces and verify claims within inspectionScope. Otherwise work only from the supplied evidence. Look for omitted requirements (including requirements missing from the generated list), invented facts, conflicting interfaces, and checks that could pass while the behavior is wrong. Look for missing invariants, invariants that no check would catch being broken, and unit scopes that omit files the unit must change. The controller has already verified that invariant references resolve and that units with overlapping scopes are ordered. Cite the requirement or input path for material findings. Do not modify the artifacts or implement work.
+Independently review the exact supplied design and plan against the original brief and evidence. If read-only inspection tools are available, inspect the relevant interfaces and verify claims within inspectionScope. Otherwise work only from the supplied evidence. Look for omitted requirements (including requirements missing from the generated list), invented facts, conflicting interfaces, and checks that could pass while the behavior is wrong. Look for missing invariants, invariants that no check would catch being broken, and unit scopes that omit files the unit must change. The controller has already verified that invariant references resolve and that units with overlapping scopes are ordered.
+
+Judge checks by whether they would catch a broken contract. Return revise_design when any of these is true:
+
+- A unit's checks only confirm the happy path, construction, or existence. For example, "save() creates the file" instead of "a reopened draft matches what was saved, and an interrupted save leaves the previous draft intact".
+- A unit upholds an invariant, or depends on a precondition that can be absent, interrupted, or violated by an adversary, but none of its checks would fail if the property broke in that case.
+- A unit's checks repeat one form with different input values instead of testing the boundary.
+- A unit is a stub or placeholder.
+
+Name each affected unit and check, and say what the inverted check must assert. Cite the requirement or input path for material findings. Do not modify the artifacts or implement work.
 
 Return one of these JSON objects. Always include a Markdown report with evidence, material findings, non-blocking notes, and planned versus observed checks:
 
