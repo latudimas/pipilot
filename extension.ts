@@ -37,9 +37,8 @@ export default function pipilot(pi: ExtensionAPI) {
         const id = verb === 'start' ? start(ctx.cwd, target, sources, { inspectPath }) : target;
         if (verb === 'start') report(pi, `PiPilot run ${id} created. Resume with /pipilot resume ${id}`);
         const run = verb === 'status' ? status(ctx.cwd, id) : await advance(ctx.cwd, id,
-          async ({ system, input, inspection }) => {
-            const timeout = AbortSignal.timeout(180_000);
-            const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+          async ({ system, input, inspection, signal: stageSignal }) => {
+            const signal = AbortSignal.any([stageSignal, AbortSignal.timeout(180_000)]);
             if (inspection) return inspectWithPi(ctx, system, input, inspection, signal);
             const response = await ctx.modelRegistry.complete(ctx.model!, {
               systemPrompt: system,
@@ -48,11 +47,13 @@ export default function pipilot(pi: ExtensionAPI) {
             if (response.stopReason !== 'stop') throw new Error(`Model call ended with ${response.stopReason}`);
             return response.content.filter(c => c.type === 'text').map(c => c.text).join('');
           }, message => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`),
-          { evidencePaths: verb === 'resume' ? sources : [] });
+          { evidencePaths: verb === 'resume' ? sources : [], signal: ctx.signal });
         const hint = run.stage === 'blocked' && run.recovery ? `\nAdd evidence or a decision note: /pipilot resume ${id} <file> [...]` : '';
         report(pi, `PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${hint}\nRun directory: ${run.dir}`);
       } catch (e) {
-        report(pi, `PiPilot error: ${e instanceof Error ? e.message : String(e)}`);
+        report(pi, ctx.signal?.aborted
+          ? 'PiPilot interrupted. Resume from the last committed stage.'
+          : `PiPilot error: ${e instanceof Error ? e.message : String(e)}`);
       } finally { ctx.ui.setStatus('pipilot', undefined); }
     },
   });

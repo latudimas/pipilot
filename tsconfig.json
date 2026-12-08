@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["extension.ts", "lib/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"]
+  "include": ["extension.ts", "lib/**/*.ts", "test/**/*.ts"]
 }

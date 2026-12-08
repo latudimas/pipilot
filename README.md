@@ -8,11 +8,12 @@ brief + evidence → intake → [explore → cross-check] → synthesize → rev
 
 ## Try it
 
-Use Pi 1.8.0 and Node.js 22.19+ with `node:sqlite`. No build or project dependency install is needed to load the extension; Pi supplies its host APIs, and Node can run the controller's erasable TypeScript directly.
+Use Pi 1.8.0 and Node.js 22.19+ with `node:sqlite`. Install the pinned Effect runtime before loading the extension. Pi supplies its host APIs, and Node runs the controller’s TypeScript directly without a build.
 
 ```sh
 git clone https://github.com/latudimas/pipilot.git
 cd pipilot
+npm ci --omit=dev
 pi -e ./extension.ts
 ```
 
@@ -68,16 +69,16 @@ The controller validates unique IDs, dependency references, acyclicity, nonempty
 - **Design revision (`revise_design`):** return to synthesis with the existing accepted research and review feedback, then review the new revision.
 - **Evidence revision (`revise_evidence`):** append targeted questions, cross-check their findings, then synthesize and review a new revision. Earlier accepted research is retained. If review requests a file not already supplied or inspected, it pauses for operator input rather than reading the requested path automatically. There is one automatic revision per route.
 - **Blocked pending operator input:** use `/pipilot resume <run-id> <new-evidence-file> [...]` with missing evidence or a text file recording your decision. PiPilot snapshots the new files before running another stage, preserves the original snapshots and accepted work, and keeps the original inspection scope. Supply new paths only; up to eight files per resume, sixteen evidence files and 192 KiB of serialized input including the brief overall. At most two operator supplements are allowed. Retry-budget blocks, stale runs, and old terminal blocks without a recovery checkpoint cannot be reopened this way.
-- **Pi interrupted:** resume from the last committed stage. An in-flight call can be repeated (and billed again); files written before an interrupted commit do not count as accepted. Runs started before the new stages continue with their original frozen draft and review prompts.
+- **Pi interrupted:** resume from the last committed stage. Cancelling an in-flight stage rolls back its transaction without spending a retry. The model call can be repeated (and billed again); files written before an interrupted commit do not count as accepted. Runs started before the new stages continue with their original frozen draft and review prompts.
 - **Changed or missing artifact or inspected evidence:** status shows `stale`; resume does not proceed. The journal pins the contents of files read or searched (including searches with no hits) and visible directory listings. Changing an explicit seed file only matters if it was also inspected; otherwise the frozen copy is authoritative. Start a new run to use changed inputs.
 - **Concurrent processes:** SQLite serializes writers per run; status remains readable. Use a local filesystem. Run state is not tamper-proof against someone who can rewrite the journal.
 
 ## Verify
 
 ```sh
-npm ci                   # developer dependencies for static type checking
-npm run typecheck        # strict TypeScript, no explicit any and no generated JS
-npm test                 # controller, DAG checks, stale detection, recovery, locking
+npm ci
+npm run typecheck        # strict TypeScript, no compiler emit
+npm test                 # controller, validation, recovery, locking, cancellation
 node test/pi-smoke.ts    # real Pi CLI, temporary profile, loopback model fixture
 ```
 

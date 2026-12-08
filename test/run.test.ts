@@ -96,6 +96,42 @@ test('process exit during review releases lock; resume skips accepted synthesis'
   assert.equal(p.status,42,p.stderr); assert.equal(status(cwd,id).stage,'review');
   const r=await advance(cwd,id,({stage})=>{assert.equal(stage,'review');return review('approve')});assert.equal(r.stage,'ready');
 });
+test('cancelling an in-flight review aborts the worker, releases the writer lock and preserves the checkpoint', { timeout: 5000 }, async t => {
+  const cwd = workspace(t), id = start(cwd, 'brief.md');
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const entered = Promise.withResolvers<AbortSignal>();
+  const pending = Promise.withResolvers<string>();
+  const first = advance(cwd, id, ({ stage, signal }) => {
+    if (stage !== 'review') return happyPath(stage);
+    entered.resolve(signal);
+    return pending.promise;
+  }, undefined, { signal: controller.signal });
+  const outcome = assert.rejects(first, /interrupt/i);
+  const workerSignal = await Promise.race([entered.promise, first.then(() => assert.fail('Expected a pending review'))]);
+  assert.equal(status(cwd, id).stage, 'review');
+  assert.equal(workerSignal.aborted, false);
+  controller.abort();
+  await outcome;
+  assert.equal(workerSignal.aborted, true);
+  const checkpoint = status(cwd, id);
+  assert.equal(checkpoint.stage, 'review');
+  assert.equal(checkpoint.failures, 0);
+  assert.ok(checkpoint.files['r1/plan.json']);
+  assert.equal(checkpoint.files['r1/REVIEW.md'], undefined);
+
+  const calls: WorkerStage[] = [];
+  const resumed = await advance(cwd, id, ({ stage }) => {
+    calls.push(stage);
+    return happyPath(stage);
+  });
+  pending.resolve(review('blocked'));
+  await Promise.resolve();
+  assert.deepEqual(calls, ['review']);
+  assert.equal(resumed.stage, 'ready');
+  assert.deepEqual(status(cwd, id), resumed);
+});
+
 test('only one controller may work on a run at once',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');let release: () => void = () => assert.fail('Gate not initialized');
   const gate=new Promise<void>(resolve=>{release=resolve});
@@ -235,6 +271,7 @@ test('legacy draft runs still use their frozen prompts and revision route',async
 });
 
 for (const [label,text,stage] of [
+  ['malformed JSON','{"requirements":','intake'],
   ['missing questions',JSON.stringify({requirements:plan.requirements}),'intake'],
   ['duplicate question IDs',intake([questions[0],question('Q1','reload')]),'intake'],
   ['duplicate question text',intake([questions[0],{...questions[1],question:'  WHAT is the  SAVE behavior?'}]),'intake'],

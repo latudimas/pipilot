@@ -1,3 +1,7 @@
+import * as Effect from 'effect/Effect';
+import * as Schema from 'effect/Schema';
+import { attempt } from './effect.ts';
+
 export interface Requirement { id: string; text: string }
 export interface PlanUnit { id: string; summary: string; requires: string[]; dependsOn: string[]; checks: string[] }
 export interface Plan { requirements: Requirement[]; units: PlanUnit[] }
@@ -124,16 +128,16 @@ function reviewOf(data: Fields, legacyReview: boolean): ReviewReply {
   return { verdict, report };
 }
 
-export function parseStageResult(text: unknown, stage: WorkerStage, { legacyReview = false } = {}): StageResult {
-  demand(typeof text === 'string' && Buffer.byteLength(text) <= 256 * 1024, 'missing or oversized response');
-  const decoded: unknown = JSON.parse(text);
+const decodeJsonReply = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+function validateStageResult(decoded: unknown, bytes: number, stage: WorkerStage, legacyReview: boolean): StageResult {
   const data = fields(decoded);
   if (nonempty(data.blocked) && (stage !== 'review' || data.verdict === undefined)) {
     return stage === 'review' ? { stage, result: { verdict: 'blocked', report: data.blocked } } : { stage: 'blocked', result: { blocked: data.blocked } };
   }
   if (stage === 'intake') return { stage, result: { requirements: requirements(data.requirements), questions: questionsOf(data.questions) } };
   if (stage === 'explore') {
-    demand(Buffer.byteLength(text) <= 16 * 1024, 'oversized exploration');
+    demand(bytes <= 16 * 1024, 'oversized exploration');
     const { findings } = data;
     demand(isArray(findings) && findings.length >= 1 && findings.length <= MAX_FINDINGS, `findings must contain 1–${MAX_FINDINGS} entries`);
     return { stage, result: { findings: findings.map(readFinding) } };
@@ -149,6 +153,22 @@ export function parseStageResult(text: unknown, stage: WorkerStage, { legacyRevi
   demand(nonempty(design), 'missing design');
   validatePlan(plan);
   return { stage, result: { design, plan } };
+}
+
+export function parseStageResultEffect(text: unknown, stage: WorkerStage, { legacyReview = false } = {}): Effect.Effect<StageResult, Error> {
+  return Effect.gen(function* () {
+    if (typeof text !== 'string' || Buffer.byteLength(text) > 256 * 1024) {
+      return yield* Effect.fail(new Error('Invalid worker result: missing or oversized response'));
+    }
+    const decoded = yield* decodeJsonReply(text).pipe(
+      Effect.mapError(cause => new Error('Invalid worker result: malformed JSON', { cause })),
+    );
+    return yield* attempt(() => validateStageResult(decoded, stage === 'explore' ? Buffer.byteLength(text) : 0, stage, legacyReview));
+  });
+}
+
+export function parseStageResult(text: unknown, stage: WorkerStage, options?: { legacyReview?: boolean }): StageResult {
+  return Effect.runSync(parseStageResultEffect(text, stage, options));
 }
 
 export function parseReply(text: unknown, stage: WorkerStage, options?: { legacyReview?: boolean }): StageResult['result'] {
