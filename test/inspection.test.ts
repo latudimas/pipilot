@@ -1,12 +1,13 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { advance, start, status } from '../lib/run.mjs';
-import { changedObservation, createInspection, INSPECTION_CALL_LIMIT } from '../lib/inspection.mjs';
+import { advance, start, status } from '../lib/run.ts';
+import type { WorkerStage } from '../lib/contract.ts';
+import { changedObservation, createInspection, INSPECTION_CALL_LIMIT } from '../lib/inspection.ts';
 
-function workspace(t) {
+function workspace(t: TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(),'pipilot-inspection-')));
   t.after(() => rmSync(cwd,{recursive:true,force:true}));
   mkdirSync(join(cwd,'src'));
@@ -17,14 +18,14 @@ function workspace(t) {
 
 const requirements = [{id:'R1',text:'Keep drafts'}];
 const questions = [{id:'Q1',question:'Where are drafts stored?',scope:'src/storage.txt'}];
-const fixtures = {
+const fixtures: Partial<Record<WorkerStage, object>> = {
   intake:{requirements,questions},
   explore:{findings:[{text:'Use local storage',citations:[{path:'src/storage.txt',quote:'Store drafts locally.'}],assumptions:[],gaps:[]}]},
   cross_check:{verdict:'accept',notes:'Verified locally'},
   synthesize:{design:'Keep drafts in local storage',plan:{requirements,units:[{id:'save',summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reopen and read saved draft']}] }},
   review:{verdict:'approve',report:'Checks cover restart'},
 };
-const reply = stage => JSON.stringify(fixtures[stage]);
+const reply = (stage: WorkerStage) => JSON.stringify(fixtures[stage] ?? assert.fail(`Unexpected stage: ${stage}`));
 
 test('inspection rejects escapes, symlinks, hidden files and out-of-scope access', t => {
   const cwd = workspace(t);
@@ -76,12 +77,12 @@ test('resume preserves scope and pins searches with no matches', async t => {
   const first = await advance(cwd,id,({stage,input,inspection}) => {
     assert.equal(input.inspectionScope,'src');
     if (stage === 'intake') assert.equal(inspection,undefined);
-    if (stage === 'explore') assert.deepEqual(inspection.searchText('src/storage.txt','network').matches,[]);
+    if (stage === 'explore') assert.deepEqual(inspection?.searchText('src/storage.txt','network').matches,[]);
     if (stage === 'cross_check') throw new Error('Pause');
     return reply(stage);
   });
   assert.equal(first.stage,'cross_check',first.note);
-  assert.ok(first.observations['file:src/storage.txt']);
+  assert.ok(first.observations?.['file:src/storage.txt']);
   writeFileSync(join(cwd,'src/storage.txt'),'network');
   assert.equal(status(cwd,id).stage,'stale');
   assert.equal((await advance(cwd,id,() => assert.fail('called with stale file evidence'))).stage,'stale');
@@ -95,6 +96,7 @@ test('review cannot approve a file changed during the model call', async t => {
       assert.equal(inspection,undefined);
     }
     if (stage === 'review') {
+      assert.ok(inspection);
       inspection.readFile('src/storage.txt');
       rmSync(join(cwd,'src/storage.txt'));
     }

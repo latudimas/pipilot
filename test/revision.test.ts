@@ -1,42 +1,47 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { parseReply } from '../lib/contract.mjs';
-import { advance, start, status } from '../lib/run.mjs';
+import { parseReply, type Finding, type IntakeReply, type Question, type WorkerStage } from '../lib/contract.ts';
+import { advance, start, status, type Worker } from '../lib/run.ts';
 
 const requirements = [{id:'R1',text:'Retain drafts'}];
 const plan = { requirements, units:[{id:'save',summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reload a saved draft']}] };
 const draft = JSON.stringify({design:'Use local storage.',plan});
-const question = (id, text) => ({id,question:text,scope:'Draft storage and recovery'});
+const question = (id: string, text: string): Question => ({id,question:text,scope:'Draft storage and recovery'});
 const initial = question('Q1','Where is the draft stored?');
 const followup = question('Q2','How can writes fail without losing a draft?');
-const intake = (...questions) => JSON.stringify({requirements,questions});
-const review = (verdict, fields) => JSON.stringify({verdict,report:'Check storage and failure recovery.',...fields});
-const explore = text => JSON.stringify({findings:[{text,citations:[],assumptions:[],gaps:[]}]});
+const intake = (...questions: Question[]) => JSON.stringify({requirements,questions});
+const review = (verdict: string, fields?: Record<string, unknown>) => JSON.stringify({verdict,report:'Check storage and failure recovery.',...fields});
+const explore = (text: string) => JSON.stringify({findings:[{text,citations:[],assumptions:[],gaps:[]}]});
 const checked = JSON.stringify({verdict:'accept',notes:'Checked.'});
-const ordinary = {intake:intake(),synthesize:draft,review:review('approve')};
+const defaults: Partial<Record<WorkerStage, string>> = {intake:intake(),synthesize:draft,review:review('approve')};
+const ordinary = (stage: WorkerStage) => defaults[stage] ?? assert.fail(`Unexpected stage: ${stage}`);
 
-function workspace(t) {
+function workspace(t: TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(),'pipilot-revision-')));
   t.after(() => rmSync(cwd,{recursive:true,force:true}));
   writeFileSync(join(cwd,'brief.md'),'Retain drafts');
   return cwd;
 }
-const read = (run, path) => readFileSync(join(run.dir,path),'utf8');
-const add = (cwd,id,worker,...evidencePaths) => advance(cwd,id,worker,undefined,{evidencePaths});
+function readJson<T>(run: { dir: string }, path: string): T {
+  const decoded: unknown = JSON.parse(readFileSync(join(run.dir,path),'utf8'));
+  return decoded as T;
+}
+const add = (cwd: string, id: string, worker: Worker, ...evidencePaths: string[]) => advance(cwd,id,worker,undefined,{evidencePaths});
 
 test('evidence revision appends research, then design revision reuses all accepted findings',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
-  const calls=[];
+  const calls: [WorkerStage, string | undefined, number][]=[];
   const result=await advance(cwd,id,({stage,input})=>{
     const checkpoint=status(cwd,id);
     calls.push([stage,input.question?.id,checkpoint.revision]);
     if(stage==='intake') return intake(initial);
     if(stage==='explore') {
-      if(input.question.id==='Q2') assert.match(input.requestFeedback,/Verdict: revise_evidence/);
+      assert.ok(input.question);
+      if(input.question.id==='Q2') assert.match(input.requestFeedback ?? '',/Verdict: revise_evidence/);
       return explore(input.question.question);
     }
     if(stage==='cross_check') {
@@ -44,15 +49,15 @@ test('evidence revision appends research, then design revision reuses all accept
       return checked;
     }
     if(stage==='synthesize') {
-      assert.deepEqual(input.research.map(r=>r.questionId),checkpoint.revision===1?['Q1']:['Q1','Q2']);
-      if(checkpoint.revision>1) assert.match(input.previous.feedback,new RegExp(`Verdict: revise_${checkpoint.revision===2?'evidence':'design'}`));
+      assert.deepEqual(input.research?.map(r=>r.questionId),checkpoint.revision===1?['Q1']:['Q1','Q2']);
+      if(checkpoint.revision>1) assert.match(input.previous?.feedback ?? '',new RegExp(`Verdict: revise_${checkpoint.revision===2?'evidence':'design'}`));
     }
     if(stage==='review') {
       assert.deepEqual(input.researchQuestions,checkpoint.revision===1?[initial]:[initial,followup]);
       if(checkpoint.revision===1) return review('revise_evidence',{questions:[followup]});
       if(checkpoint.revision===2) return review('revise_design');
     }
-    return ordinary[stage];
+    return ordinary(stage);
   });
   assert.equal(result.stage,'ready',result.note);
   assert.equal(result.revision,3);
@@ -61,11 +66,11 @@ test('evidence revision appends research, then design revision reuses all accept
     ['explore','Q2',2],['cross_check','Q2',2],['synthesize',undefined,2],['review',undefined,2],
     ['synthesize',undefined,3],['review',undefined,3],
   ]);
-  assert.deepEqual(JSON.parse(read(result,'intake.json')).questions,[initial]);
-  assert.deepEqual(JSON.parse(read(result,'r1/review-result.json')).questions,[followup]);
-  assert.equal(JSON.parse(read(result,'research/q1/accepted.json')).findings[0].text,initial.question);
-  assert.equal(JSON.parse(read(result,'research/q2/accepted.json')).questionId,'Q2');
-  assert.equal(JSON.parse(read(result,'r3/review-result.json')).verdict,'approve');
+  assert.deepEqual(readJson<IntakeReply>(result,'intake.json').questions,[initial]);
+  assert.deepEqual(readJson<{ questions: Question[] }>(result,'r1/review-result.json').questions,[followup]);
+  assert.equal(readJson<{ findings: Finding[] }>(result,'research/q1/accepted.json').findings[0].text,initial.question);
+  assert.equal(readJson<{ questionId: string }>(result,'research/q2/accepted.json').questionId,'Q2');
+  assert.equal(readJson<{ verdict: string }>(result,'r3/review-result.json').verdict,'approve');
 });
 
 for (const verdict of ['revise_evidence','blocked']) test(`${verdict} can wait for operator evidence and resume the same run`,async t=>{
@@ -73,10 +78,10 @@ for (const verdict of ['revise_evidence','blocked']) test(`${verdict} can wait f
   writeFileSync(join(cwd,'seed.md'),'Seed context');
   writeFileSync(join(cwd,'not-authorized.md'),'Never auto-read this file');
   const id=start(cwd,'brief.md',['seed.md']);
-  const first=await advance(cwd,id,({stage})=>stage==='review'?review(verdict,{missingPaths:['not-authorized.md']}):ordinary[stage]);
+  const first=await advance(cwd,id,({stage})=>stage==='review'?review(verdict,{missingPaths:['not-authorized.md']}):ordinary(stage));
   assert.equal(first.stage,'blocked',first.note);
   assert.equal(first.revision,1);
-  assert.deepEqual(first.recovery.missingPaths,['not-authorized.md']);
+  assert.deepEqual(first.recovery?.missingPaths,['not-authorized.md']);
   assert.equal(first.inputSnapshot,undefined);
   assert.equal((await advance(cwd,id,()=>assert.fail('plain resume invoked model'))).stage,'blocked');
   await assert.rejects(add(cwd,id,()=>assert.fail(),'seed.md'),/only new evidence paths/);
@@ -85,8 +90,8 @@ for (const verdict of ['revise_evidence','blocked']) test(`${verdict} can wait f
   writeFileSync(join(cwd,'decision note.md'),'Local mode is mandatory.');
   const paused=await add(cwd,id,({stage,input})=>{
     assert.equal(stage,'explore');
-    assert.match(input.requestFeedback,new RegExp(`Verdict: ${verdict}`));
-    assert.deepEqual(input.evidence.map(f=>f.path),['seed.md','decision note.md']);
+    assert.match(input.requestFeedback ?? '',new RegExp(`Verdict: ${verdict}`));
+    assert.deepEqual(input.evidence?.map(f=>f.path),['seed.md','decision note.md']);
     assert.deepEqual(input.requestedPaths,['not-authorized.md']);
     assert.equal(input.inspectionScope,undefined);
     throw new Error('Pause after committing input');
@@ -102,19 +107,19 @@ for (const verdict of ['revise_evidence','blocked']) test(`${verdict} can wait f
     assert.deepEqual(events.map(row=>row.event),['stage_error','evidence_supplemented']);
   } finally { db.close(); }
   writeFileSync(join(cwd,'decision note.md'),'Changed after snapshot');
-  const calls=[];
+  const calls: WorkerStage[]=[];
   const result=await advance(cwd,id,({stage,input})=>{
     calls.push(stage);
     if(stage==='explore' || stage==='cross_check' || stage==='review') {
-      assert.deepEqual(input.evidence.map(f=>f.text),['Seed context','Local mode is mandatory.']);
+      assert.deepEqual(input.evidence?.map(f=>f.text),['Seed context','Local mode is mandatory.']);
     }
     if(stage==='explore') return explore('Local mode mandatory.');
     if(stage==='cross_check') return checked;
     if(stage==='synthesize') {
       assert.equal(input.evidence,undefined);
-      assert.equal(input.research[0].findings[0].text,'Local mode mandatory.');
+      assert.equal(input.research?.[0].findings[0].text,'Local mode mandatory.');
     }
-    return ordinary[stage];
+    return ordinary(stage);
   });
   assert.equal(result.stage,'ready',result.note);
   assert.deepEqual(calls,['explore','cross_check','synthesize','review']);
@@ -131,16 +136,16 @@ test('cross-check blocker resumes the same finding without replacing accepted ar
     return JSON.stringify({verdict:'blocked',notes:'Need an operator decision'});
   });
   assert.equal(first.stage,'blocked',first.note);
-  assert.equal(first.recovery.stage,'cross_check');
+  assert.equal(first.recovery?.stage,'cross_check');
   assert.equal(first.files['research/q1/a1/cross-check-f1.json'],undefined);
   writeFileSync(join(cwd,'decision.md'),'Keep draft on this device');
   const result=await add(cwd,id,({stage,input})=>{
     if(stage==='cross_check') {
-      assert.equal(input.finding.text,'Draft persists');
-      assert.equal(input.evidence[0].text,'Keep draft on this device');
+      assert.equal(input.finding?.text,'Draft persists');
+      assert.equal(input.evidence?.[0].text,'Keep draft on this device');
       return checked;
     }
-    return ordinary[stage];
+    return ordinary(stage);
   },'decision.md');
   assert.equal(result.stage,'ready',result.note);
   assert.equal(result.revision,1);
@@ -152,18 +157,18 @@ test('synthesis blocker routes the supplement through cross-check before synthes
   const cwd=workspace(t),id=start(cwd,'brief.md');
   const first=await advance(cwd,id,({stage})=>stage==='intake'?intake():JSON.stringify({blocked:'Need the storage decision'}));
   assert.equal(first.stage,'blocked',first.note);
-  assert.equal(first.recovery.stage,'synthesize');
+  assert.equal(first.recovery?.stage,'synthesize');
   writeFileSync(join(cwd,'decision.md'),'Use local storage');
-  const calls=[];
+  const calls: WorkerStage[]=[];
   const result=await add(cwd,id,({stage,input})=>{
     calls.push(stage);
     if(stage==='explore') {
-      assert.match(input.requestFeedback,/Need the storage decision/);
+      assert.match(input.requestFeedback ?? '',/Need the storage decision/);
       return explore('Use local storage');
     }
     if(stage==='cross_check') return checked;
     if(stage==='synthesize') assert.equal(input.evidence,undefined);
-    return ordinary[stage];
+    return ordinary(stage);
   },'decision.md');
   assert.equal(result.stage,'ready',result.note);
   assert.deepEqual(calls,['explore','cross_check','synthesize','review']);
@@ -177,7 +182,7 @@ test('second evidence revision hits the automatic budget instead of looping',asy
     if(stage==='review') return review('revise_evidence',{questions:[question(`new-${++reviews}`,`Verify claim ${reviews}`)]});
     if(stage==='explore') { researches++; return explore('New material'); }
     if(stage==='cross_check') return checked;
-    return ordinary[stage];
+    return ordinary(stage);
   });
   assert.equal(result.stage,'blocked',result.note);
   assert.match(result.note,/evidence revision budget exhausted/);
@@ -219,7 +224,7 @@ test('duplicate queued question IDs fail review without opening a new revision',
     if(stage==='explore') return explore('Draft persists');
     if(stage==='cross_check') return checked;
     if(stage==='review') return review('revise_evidence',{questions:[initial]});
-    return ordinary[stage];
+    return ordinary(stage);
   });
   assert.equal(result.stage,'review');
   assert.equal(result.revision,1);

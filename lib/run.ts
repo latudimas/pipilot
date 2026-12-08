@@ -2,27 +2,77 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { parseReply } from './contract.mjs';
-import { changedObservation, createInspection, inspectionScope } from './inspection.mjs';
+import {
+  isWorkerStage, parseStageResult, type CrossCheckReply, type DesignReply, type ExploreReply, type Finding,
+  type IntakeReply, type Plan, type Question, type Requirement, type StageResult, type WorkerStage,
+} from './contract.ts';
+import { changedObservation, createInspection, inspectionScope, type Inspection, type ObservationDigests } from './inspection.ts';
 
-const hash = s => createHash('sha256').update(s).digest('hex');
-const json = obj => JSON.stringify(obj, null, 2) + '\n';
+type RunStage = WorkerStage | 'ready' | 'blocked';
+type Artifacts = Record<string, string>;
+interface Source { path: string; text: string }
+interface InputSnapshot { brief: Source; evidence: Source[]; inspectionScope?: string }
+interface ResearchCursor { question: number; attempt: number; finding: number; feedback?: string }
+interface ResearchTask { question: Question; feedback?: string; missingPaths?: string[] }
+interface AcceptedResearch { questionId: string; findings: (Finding & { notes: string })[] }
+interface ResearchRequest { questions?: Question[]; missingPaths?: string[]; feedback: string }
+interface Recovery extends ResearchRequest { stage: WorkerStage; evidenceRevision?: boolean }
+interface JournalState {
+  stage: RunStage;
+  revision: number;
+  failures: number;
+  files: Artifacts;
+  note: string;
+  reviewContract?: number;
+  observations?: ObservationDigests;
+  cursor?: ResearchCursor;
+  followups?: ResearchTask[];
+  recovery?: Recovery;
+  inputSnapshot?: string;
+  supplements?: number;
+  blockerCount?: number;
+  designRevisions?: number;
+  evidenceRevisions?: number;
+}
+interface StaleCheck { stale: string; source?: string }
+type CheckResult = StaleCheck | { contents: Artifacts };
+
+interface WorkerInput extends Omit<InputSnapshot, 'evidence'> {
+  evidence?: Source[];
+  requirements?: Requirement[];
+  question?: Question;
+  finding?: Finding;
+  feedback?: string;
+  requestFeedback?: string;
+  requestedPaths?: string[];
+  research?: AcceptedResearch[];
+  researchQuestions?: Question[];
+  previous?: DesignReply & { feedback: string };
+  design?: string;
+  plan?: Plan;
+}
+export interface WorkerRequest { stage: WorkerStage; system: string; input: WorkerInput; inspection?: Inspection }
+export type Worker = (request: WorkerRequest) => string | Promise<string>;
+
+type PromptPack = Record<WorkerStage | 'shared', string>;
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_ATTEMPTS = 2, MAX_EXPLORATIONS = 2, MAX_SUPPLEMENTS = 2;
 const REVIEW_CONTRACT = 2;
 const promptFiles = { shared: 'shared', intake: 'intake', explore: 'explore', cross_check: 'cross-check', synthesize: 'synthesize', review: 'review' };
 
-function inside(root, file) {
+function inside(root: string, file: string) {
   const rel = relative(root, file);
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
-function safeDir(dir, create = false) {
+function safeDir(dir: string, create = false): string {
   // Do not follow an existing symlink before creating any children.
   if (create && !existsSync(dir)) { safeDir(dirname(dir)); mkdirSync(dir, { mode: 0o700 }); }
   if (realpathSync(dir) !== dir || !statSync(dir).isDirectory()) throw new Error(`Unsafe run directory: ${dir}`);
   return dir;
 }
-function source(root, name) {
+function source(root: string, name: string): Source {
   const path = realpathSync(resolve(root, name));
   const stat = statSync(path);
   if (!inside(root, path) || !stat.isFile() || stat.size > 64 * 1024) throw new Error(`Expected a workspace text file ≤64 KiB: ${name}`);
@@ -30,7 +80,7 @@ function source(root, name) {
   if (data.includes(0)) throw new Error(`Not a text file: ${name}`);
   return { path: relative(root, path), text: new TextDecoder('utf-8', { fatal: true }).decode(data) };
 }
-function atomic(dir, name, content) {
+function atomic(dir: string, name: string, content: string) {
   const path = join(dir, name);
   safeDir(dirname(path));
   const tmp = join(dirname(path), '.' + randomUUID() + '.tmp');
@@ -38,27 +88,32 @@ function atomic(dir, name, content) {
   renameSync(tmp, path);
   return hash(content);
 }
-function directory(cwd, id) {
+function directory(cwd: string, id: string) {
   if (!idPattern.test(id)) throw new Error('Invalid run ID');
   return safeDir(join(realpathSync(cwd), '.pipilot', 'runs', id));
 }
-function database(dir, readOnly = false) {
+function database(dir: string, readOnly = false) {
   const path = join(dir, 'journal.sqlite');
   if (existsSync(path) && realpathSync(path) !== path) throw new Error('Unsafe journal path');
   return new DatabaseSync(path, { readOnly });
 }
-function record(db, event, state) {
+function record(db: DatabaseSync, event: string, state: JournalState) {
   db.prepare('INSERT INTO events(at,event,state) VALUES (?,?,?)').run(new Date().toISOString(), event, JSON.stringify(state));
 }
-function latest(db) {
+// Journal rows and hash-checked artifacts were written by the controller, not by workers.
+function readStored<T>(text: string): T {
+  const decoded: unknown = JSON.parse(text);
+  return decoded as T;
+}
+function latest(db: DatabaseSync): JournalState {
   const row = db.prepare('SELECT state FROM events ORDER BY seq DESC LIMIT 1').get();
-  if (!row) throw new Error('Incomplete run: create a new run');
-  return JSON.parse(row.state);
+  if (typeof row?.state !== 'string') throw new Error('Incomplete run: create a new run');
+  return readStored<JournalState>(row.state);
 }
 function promptPack() {
   return Object.fromEntries(Object.entries(promptFiles).map(([stage, name]) => [stage, readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), 'utf8')]));
 }
-export function start(cwd, briefPath, evidencePaths = [], { inspectPath } = {}) {
+export function start(cwd: string, briefPath: string, evidencePaths: string[] = [], { inspectPath }: { inspectPath?: string } = {}) {
   if (evidencePaths.length > 8) throw new Error('Supply at most 8 evidence files');
   const root = realpathSync(cwd), brief = source(root, briefPath), evidence = evidencePaths.map(p => source(root, p));
   if (!brief.text.trim() || Buffer.byteLength(json([brief, ...evidence])) > 96 * 1024) throw new Error('Empty brief or input exceeds 96 KiB');
@@ -74,8 +129,8 @@ export function start(cwd, briefPath, evidencePaths = [], { inspectPath } = {}) 
   } finally { db.close(); }
   return id;
 }
-function inspect(root, dir, state) {
-  const contents = {};
+function inspect(root: string, dir: string, state: JournalState): CheckResult {
+  const contents: Artifacts = {};
   for (const [name, digest] of Object.entries(state.files)) {
     const path = resolve(dir, name);
     if (!inside(dir, path) || !existsSync(path) || realpathSync(path) !== path) return { stale: name };
@@ -86,30 +141,34 @@ function inspect(root, dir, state) {
   const changed = changedObservation(root, state.observations);
   return changed ? { stale: changed, source: 'inspected workspace path' } : { contents };
 }
-function staleState(state, { stale, source = 'artifact' }) {
-  return { ...state, stage: 'stale', note: `Changed or missing ${source}: ${stale}. Start a new run.` };
+function staleState(state: JournalState, { stale, source = 'artifact' }: StaleCheck) {
+  return { ...state, stage: 'stale' as const, note: `Changed or missing ${source}: ${stale}. Start a new run.` };
 }
-export function status(cwd, id) {
+export function status(cwd: string, id: string) {
   const root = realpathSync(cwd), dir = directory(root, id), db = database(dir, true);
   try {
     const state = latest(db), checked = inspect(root, dir, state);
-    return { id, dir, ...(checked.stale ? staleState(state, checked) : state) };
+    return { id, dir, ...('stale' in checked ? staleState(state, checked) : state) };
   } finally { db.close(); }
 }
-function artifacts(contents, rev) {
-  return { design: contents[`r${rev}/design.md`], plan: JSON.parse(contents[`r${rev}/plan.json`]) };
+function artifacts(contents: Artifacts, rev: number): DesignReply {
+  return { design: contents[`r${rev}/design.md`], plan: readStored<Plan>(contents[`r${rev}/plan.json`]) };
 }
-const readArtifact = (contents, name) => JSON.parse(contents[name]);
-const researchPath = ({ question, attempt }) => `research/q${question + 1}/a${attempt}`;
-const acceptedPath = question => `research/q${question + 1}/accepted.json`;
-const checkPath = (cursor, finding) => `${researchPath(cursor)}/cross-check-f${finding + 1}.json`;
-const activeInput = (state, contents) => readArtifact(contents, state.inputSnapshot ?? 'input.json');
+const readArtifact = <T>(contents: Artifacts, name: string) => readStored<T>(contents[name]);
+const researchPath = ({ question, attempt }: ResearchCursor) => `research/q${question + 1}/a${attempt}`;
+const acceptedPath = (question: number) => `research/q${question + 1}/accepted.json`;
+const checkPath = (cursor: ResearchCursor, finding: number) => `${researchPath(cursor)}/cross-check-f${finding + 1}.json`;
+const activeInput = (state: JournalState, contents: Artifacts) => readArtifact<InputSnapshot>(contents, state.inputSnapshot ?? 'input.json');
 
-function researchTasks(state, contents) {
-  const initial = contents['intake.json'] ? readArtifact(contents, 'intake.json').questions : [];
+function researchCursor(state: JournalState): ResearchCursor {
+  if (!state.cursor) throw new Error(`Missing research cursor for ${state.stage}`);
+  return state.cursor;
+}
+function researchTasks(state: JournalState, contents: Artifacts): ResearchTask[] {
+  const initial = contents['intake.json'] ? readArtifact<IntakeReply>(contents, 'intake.json').questions : [];
   return [...initial.map(question => ({ question })), ...(state.followups ?? [])];
 }
-function reopenResearch(state, contents, { questions = [], missingPaths = [], feedback }) {
+function reopenResearch(state: JournalState, contents: Artifacts, { questions = [], missingPaths = [], feedback }: ResearchRequest) {
   const existing = researchTasks(state, contents);
   if (!questions.length) {
     const used = new Set(existing.map(task => task.question.id));
@@ -122,18 +181,18 @@ function reopenResearch(state, contents, { questions = [], missingPaths = [], fe
     }];
   }
   return {
-    stage: 'explore',
+    stage: 'explore' as const,
     cursor: { question: existing.length, attempt: 1, finding: 0 },
     followups: [...(state.followups ?? []), ...questions.map(question => ({ question, feedback, missingPaths }))],
   };
 }
-function unavailablePaths(state, contents, missingPaths) {
+function unavailablePaths(state: JournalState, contents: Artifacts, missingPaths: string[]) {
   const supplied = new Set(activeInput(state, contents).evidence.map(file => file.path.split(sep).join('/')));
   return missingPaths.filter(path => !supplied.has(path) && !Object.hasOwn(state.observations ?? {}, `file:${path}`));
 }
 
-function stageInput(state, contents) {
-  const { stage, revision, cursor } = state;
+function stageInput(stage: WorkerStage, state: JournalState, contents: Artifacts): WorkerInput {
+  const { revision } = state;
   const snapshot = activeInput(state, contents);
   if (stage === 'intake') return snapshot;
   if (stage === 'review') {
@@ -145,101 +204,108 @@ function stageInput(state, contents) {
     : {};
   // In-progress runs created before intake can still resume with their frozen prompts.
   if (stage === 'draft') return { ...snapshot, ...previous };
-  const { requirements } = readArtifact(contents, 'intake.json');
+  const { requirements } = readArtifact<IntakeReply>(contents, 'intake.json');
   const tasks = researchTasks(state, contents);
   if (stage === 'synthesize') {
-    const research = tasks.map((_, i) => readArtifact(contents, acceptedPath(i)));
+    const research = tasks.map((_, i) => readArtifact<AcceptedResearch>(contents, acceptedPath(i)));
     // The zero-question path uses intake's determination that the supplied snapshot is sufficient.
     return { brief: snapshot.brief, requirements, research, ...(!tasks.length && { evidence: snapshot.evidence }), ...previous };
   }
+  const cursor = researchCursor(state);
   const { question, feedback: request, missingPaths } = tasks[cursor.question];
   if (stage === 'explore') {
-    const feedback = cursor.feedback && readArtifact(contents, cursor.feedback).notes;
+    const feedback = cursor.feedback && readArtifact<CrossCheckReply>(contents, cursor.feedback).notes;
     return {
       ...snapshot, requirements, question, ...(request && { requestFeedback: contents[request] }),
       ...(missingPaths?.length && { requestedPaths: missingPaths }), ...(feedback && { feedback }),
     };
   }
-  const { findings } = readArtifact(contents, `${researchPath(cursor)}/explore.json`);
+  const { findings } = readArtifact<ExploreReply>(contents, `${researchPath(cursor)}/explore.json`);
   return { ...snapshot, question, finding: findings[cursor.finding] };
 }
 
-function applyReply(dir, state, contents, reply) {
-  const { stage, revision } = state;
+function applyReply(dir: string, state: JournalState, contents: Artifacts, stage: WorkerStage, reply: StageResult): JournalState {
+  const { revision } = state;
+  const { stage: completed, result } = reply;
   const files = { ...state.files };
-  let next = stage, rev = revision, note, cursor = state.cursor, followups = state.followups, recovery;
+  let next: RunStage = stage;
+  let rev = revision, note = state.note, cursor = state.cursor, followups = state.followups;
+  let recovery: Recovery | undefined;
   let { blockerCount = 0, designRevisions = 0, evidenceRevisions = 0 } = state;
-  const save = (name, value) => {
+  const save = (name: string, value: string) => {
     const parents = name.split('/').slice(0, -1);
     let parent = dir;
     for (const part of parents) parent = safeDir(join(parent, part), true);
     files[name] = atomic(dir, name, value);
   };
-  const saveJson = (name, value) => save(name, json(value));
-  const block = (reason, recover) => {
+  const saveJson = (name: string, value: unknown) => save(name, json(value));
+  const block = (reason: string, recover?: Partial<Omit<Recovery, 'stage'>>) => {
     next = 'blocked'; note = reason;
     const path = ++blockerCount === 1 ? 'BLOCKED.md' : `blockers/${blockerCount}.md`;
     save(path, reason + '\n');
     if (recover && (state.supplements ?? 0) < MAX_SUPPLEMENTS) recovery = { stage, feedback: path, ...recover };
   };
-  const evidenceRoute = request => {
+  const evidenceRoute = (request: ResearchRequest) => {
     const reopened = reopenResearch(state, contents, request);
     next = reopened.stage; cursor = reopened.cursor; followups = reopened.followups;
     rev++; evidenceRevisions++; note = 'Evidence revision requested; researching the new questions';
   };
-  if (reply.blocked) {
-    block(reply.blocked, {});
-  } else if (stage === 'intake') {
-    saveJson('intake.json', reply);
-    if (reply.questions.length) {
+  if (completed === 'blocked') {
+    block(result.blocked, {});
+  } else if (completed === 'intake') {
+    saveJson('intake.json', result);
+    if (result.questions.length) {
       next = 'explore'; cursor = { question: 0, attempt: 1, finding: 0 };
-      note = `Intake identified ${reply.questions.length} research question(s)`;
+      note = `Intake identified ${result.questions.length} research question(s)`;
     } else {
       next = 'synthesize'; note = 'Intake found no open research questions';
     }
-  } else if (stage === 'explore') {
-    saveJson(`${researchPath(cursor)}/explore.json`, reply);
+  } else if (completed === 'explore') {
+    saveJson(`${researchPath(researchCursor(state))}/explore.json`, result);
     next = 'cross_check'; note = 'Exploration recorded; findings await cross-check';
-  } else if (stage === 'cross_check') {
+  } else if (completed === 'cross_check') {
+    const current = researchCursor(state);
     const tasks = researchTasks(state, contents);
-    const questionId = tasks[cursor.question].question.id;
-    const path = checkPath(cursor, cursor.finding);
+    const questionId = tasks[current.question].question.id;
+    const path = checkPath(current, current.finding);
     // A blocker is not a completed check; leave this slot free for a later attempt.
-    if (reply.verdict !== 'blocked') saveJson(path, reply);
-    if (reply.verdict === 'blocked') {
-      block(`${questionId}: ${reply.notes}`, {});
-    } else if (reply.verdict === 'revise') {
-      if (cursor.attempt >= MAX_EXPLORATIONS) {
-        block(`${questionId}: exploration revision budget exhausted. ${reply.notes}`);
+    if (result.verdict !== 'blocked') saveJson(path, result);
+    if (result.verdict === 'blocked') {
+      block(`${questionId}: ${result.notes}`, {});
+    } else if (result.verdict === 'revise') {
+      if (current.attempt >= MAX_EXPLORATIONS) {
+        block(`${questionId}: exploration revision budget exhausted. ${result.notes}`);
       } else {
         next = 'explore'; note = `${questionId}: cross-check requested re-exploration`;
-        cursor = { question: cursor.question, attempt: cursor.attempt + 1, finding: 0, feedback: path };
+        cursor = { question: current.question, attempt: current.attempt + 1, finding: 0, feedback: path };
       }
     } else {
-      const { findings } = readArtifact(contents, `${researchPath(cursor)}/explore.json`);
-      if (cursor.finding + 1 < findings.length) {
-        cursor = { ...cursor, finding: cursor.finding + 1 };
+      const { findings } = readArtifact<ExploreReply>(contents, `${researchPath(current)}/explore.json`);
+      if (current.finding + 1 < findings.length) {
+        cursor = { ...current, finding: current.finding + 1 };
         note = `${questionId}: finding accepted; more findings to cross-check`;
       } else {
-        saveJson(acceptedPath(cursor.question), {
+        const accepted: AcceptedResearch = {
           questionId,
           findings: findings.map((finding, i) => ({
-            ...finding, notes: i === cursor.finding ? reply.notes : readArtifact(contents, checkPath(cursor, i)).notes,
+            ...finding, notes: i === current.finding ? result.notes : readArtifact<CrossCheckReply>(contents, checkPath(current, i)).notes,
           })),
-        });
+        };
+        saveJson(acceptedPath(current.question), accepted);
         note = `${questionId}: all findings accepted`;
-        if (cursor.question + 1 < tasks.length) {
-          next = 'explore'; cursor = { question: cursor.question + 1, attempt: 1, finding: 0 };
+        if (current.question + 1 < tasks.length) {
+          next = 'explore'; cursor = { question: current.question + 1, attempt: 1, finding: 0 };
         } else {
           next = 'synthesize'; cursor = undefined;
         }
       }
     }
-  } else if (stage === 'draft' || stage === 'synthesize') {
-    save(`r${revision}/design.md`, reply.design + '\n');
-    saveJson(`r${revision}/plan.json`, reply.plan);
+  } else if (completed === 'draft' || completed === 'synthesize') {
+    save(`r${revision}/design.md`, result.design + '\n');
+    saveJson(`r${revision}/plan.json`, result.plan);
     next = 'review'; note = 'Structural plan checks passed';
-  } else {
+  } else if (completed === 'review') {
+    const reply = result;
     const path = `r${revision}/REVIEW.md`;
     save(path, `# Verdict: ${reply.verdict}\n\n${reply.report}\n`);
     saveJson(`r${revision}/review-result.json`, reply);
@@ -259,7 +325,7 @@ function applyReply(dir, state, contents, reply) {
       else if (missing.length) {
         block(`See ${path}; add evidence or a decision note for: ${missing.join(', ')}`, { questions, missingPaths, feedback: path, evidenceRevision: true });
       } else evidenceRoute({ questions, missingPaths, feedback: path });
-    } else {
+    } else if (reply.verdict === 'blocked') {
       const requested = reply.missingPaths?.length ? `; requested files: ${reply.missingPaths.join(', ')}` : '';
       block(`See ${path} for the blocker and required operator input${requested}`, { questions: reply.questions, missingPaths: reply.missingPaths, feedback: path });
     }
@@ -267,18 +333,20 @@ function applyReply(dir, state, contents, reply) {
   return { ...state, stage: next, revision: rev, failures: 0, files, note, cursor, followups, recovery, blockerCount, designRevisions, evidenceRevisions };
 }
 
-function lock(db) {
+function lock(db: DatabaseSync) {
   try { db.exec('BEGIN IMMEDIATE'); } catch (e) {
-    if (e.errcode === 5 || e.errcode === 6) throw new Error('This run is already active in another command');
+    if (e && typeof e === 'object' && 'errcode' in e && (e.errcode === 5 || e.errcode === 6)) {
+      throw new Error('This run is already active in another command');
+    }
     throw e;
   }
 }
 
-function supplement(db, root, dir, paths) {
+function supplement(db: DatabaseSync, root: string, dir: string, paths: string[]) {
   lock(db);
   try {
     const state = latest(db), checked = inspect(root, dir, state);
-    if (checked.stale) throw new Error(staleState(state, checked).note);
+    if ('stale' in checked) throw new Error(staleState(state, checked).note);
     const supplements = (state.supplements ?? 0) + 1, recovery = state.recovery;
     if (state.stage !== 'blocked' || !recovery || supplements > MAX_SUPPLEMENTS) {
       throw new Error('New evidence is only accepted for a blocked run awaiting evidence or a decision');
@@ -292,7 +360,7 @@ function supplement(db, root, dir, paths) {
     }
     const inputSnapshot = `input-s${supplements}.json`;
     const files = { ...state.files, [inputSnapshot]: atomic(dir, inputSnapshot, json({ ...snapshot, evidence })) };
-    let reopened = { stage: recovery.stage };
+    let reopened: Partial<JournalState> & { stage: WorkerStage } = { stage: recovery.stage };
     if (['synthesize', 'review'].includes(recovery.stage)) {
       // Research the supplement before any new design. Legacy draft runs keep their frozen workflow.
       reopened = Object.hasOwn(files, 'intake.json') ? reopenResearch(state, checked.contents, recovery) : { stage: 'draft' };
@@ -307,33 +375,35 @@ function supplement(db, root, dir, paths) {
   } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e; }
 }
 
-async function step(db, root, dir, worker, observe) {
+type Observer = (message: string) => void;
+async function step(db: DatabaseSync, root: string, dir: string, worker: Worker, observe?: Observer) {
   // The writer lock spans one worker stage. Process exit rolls it back; status readers stay independent.
   lock(db);
   try {
     const state = latest(db), checked = inspect(root, dir, state);
-    if (checked.stale || ['ready','blocked'].includes(state.stage)) { db.exec('ROLLBACK'); return false; }
+    if ('stale' in checked || state.stage === 'ready' || state.stage === 'blocked') { db.exec('ROLLBACK'); return false; }
     const { contents } = checked, { revision, stage, cursor } = state;
-    if (stage === 'shared' || (stage !== 'draft' && !Object.hasOwn(promptFiles, stage))) throw new Error(`Unrecognized stage: ${stage}`);
-    const pack = readArtifact(contents, 'prompts.json');
-    const input = stageInput(state, contents);
-    const focus = cursor ? ` · ${input.question.id} · exploration ${cursor.attempt}${stage === 'cross_check' ? ` · finding ${cursor.finding + 1}` : ''}` : '';
+    if (!isWorkerStage(stage)) throw new Error(`Unrecognized stage: ${stage}`);
+    const pack = readArtifact<PromptPack>(contents, 'prompts.json');
+    const input = stageInput(stage, state, contents);
+    const focus = cursor && input.question ? ` · ${input.question.id} · exploration ${cursor.attempt}${stage === 'cross_check' ? ` · finding ${cursor.finding + 1}` : ''}` : '';
     observe?.(`${stage}${focus} · revision ${revision} · attempt ${state.failures + 1}`);
     const inspection = input.inspectionScope && ['explore', 'cross_check', 'review'].includes(stage)
       ? createInspection(root, input.inspectionScope, state.observations)
       : undefined;
     if (inspection) state.observations = inspection.observations;
-    let reply;
+    let reply: StageResult;
     try {
       const text = await worker({ stage, system: `${pack.shared}\n${pack[stage]}`, input, inspection: inspection?.tools });
-      reply = parseReply(text, stage, { legacyReview: state.reviewContract !== REVIEW_CONTRACT });
-      if (stage === 'review' && reply.questions?.length) {
+      reply = parseStageResult(text, stage, { legacyReview: state.reviewContract !== REVIEW_CONTRACT });
+      if (reply.stage === 'review' && 'questions' in reply.result && reply.result.questions?.length) {
         const used = new Set(researchTasks(state, contents).map(task => task.question.id));
-        if (reply.questions.some(question => used.has(question.id))) throw new Error('Invalid worker result: follow-up question IDs must be new');
+        if (reply.result.questions.some(question => used.has(question.id))) throw new Error('Invalid worker result: follow-up question IDs must be new');
       }
     } catch (e) {
       const failures = state.failures + 1, exhausted = failures >= MAX_ATTEMPTS;
-      record(db, 'stage_error', { ...state, failures, stage: exhausted ? 'blocked' : stage, note: `${String(e?.message || e).slice(0, 500)}. ${exhausted ? 'Attempt budget exhausted; start a new run.' : 'Use resume to retry.'}` });
+      const message = e && typeof e === 'object' && 'message' in e ? e.message || e : e;
+      record(db, 'stage_error', { ...state, failures, stage: exhausted ? 'blocked' : stage, note: `${String(message).slice(0, 500)}. ${exhausted ? 'Attempt budget exhausted; start a new run.' : 'Use resume to retry.'}` });
       db.exec('COMMIT'); return false;
     }
     // A valid verdict cannot bless evidence changed while the worker was active.
@@ -341,12 +411,12 @@ async function step(db, root, dir, worker, observe) {
       record(db, 'workspace_changed', state);
       db.exec('COMMIT'); return false;
     }
-    const result = applyReply(dir, state, contents, reply);
+    const result = applyReply(dir, state, contents, stage, reply);
     record(db, `${stage}_result`, result);
     db.exec('COMMIT'); return !['ready', 'blocked'].includes(result.stage);
   } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e; }
 }
-export async function advance(cwd, id, worker, observe, { evidencePaths = [] } = {}) {
+export async function advance(cwd: string, id: string, worker: Worker, observe?: Observer, { evidencePaths = [] }: { evidencePaths?: string[] } = {}) {
   const root = realpathSync(cwd), dir = directory(root, id), db = database(dir);
   try {
     if (evidencePaths.length) supplement(db, root, dir, evidencePaths);

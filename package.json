@@ -16,6 +16,13 @@
     ]
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit && node scripts/no-explicit-any.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@types/node": "22.20.7",
+    "typebox": "1.3.27",
+    "typescript": "5.9.3"
   }
 }

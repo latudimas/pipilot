@@ -1,4 +1,4 @@
-// Run with `node test/pi-smoke.mjs`. Uses only a loopback model fixture and a temporary Pi profile.
+// Run with `node test/pi-smoke.ts`. Uses only a loopback model fixture and a temporary Pi profile.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -8,12 +8,16 @@ import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { status } from '../lib/run.mjs';
+import { status } from '../lib/run.ts';
 
 const plan = {requirements:[{id:'R1',text:'Keep drafts'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],dependsOn:[],checks:['Draft survives reload']}]};
-const tool = (name, args) => ({name,arguments:JSON.stringify(args)});
+const tool = (name: string, args: Record<string, string>) => ({name,arguments:JSON.stringify(args)});
+interface FixtureRequest {
+  messages: { role: string; content: unknown }[];
+  tools?: { function: { name: string } }[];
+}
 
-async function smoke(scoped, supplement = false) {
+async function smoke(scoped: boolean, supplement = false) {
   const dir = mkdtempSync(join(tmpdir(),'pipilot-smoke-'));
   const profile = join(dir,'profile'); mkdirSync(profile);
   mkdirSync(join(dir,'repo scope'));
@@ -23,7 +27,7 @@ async function smoke(scoped, supplement = false) {
   writeFileSync(join(dir,storage),'Store drafts locally. Scratch notes.');
   writeFileSync(join(dir,'repo scope/checks.md'),'Verify reload.');
   writeFileSync(join(dir,'decision note.md'),'Local-only operation is mandatory.');
-  const requests = [];
+  const requests: FixtureRequest[] = [];
   const replies = [
     {requirements:plan.requirements,questions:[{id:'Q1',question:'How are drafts stored?',scope:storage}]},
     ...(scoped ? [tool('list_dir',{path:'repo scope'}),tool('read_file',{path:storage})] : []),
@@ -41,22 +45,26 @@ async function smoke(scoped, supplement = false) {
     {verdict:'approve',report:'R1 has a reload check.'},
   ];
   const server = createServer(async (req,res) => {
-    let data=''; for await (const chunk of req) data+=chunk;
-    const payload=JSON.parse(data);
+    req.setEncoding('utf8');
+    let data=''; for await (const chunk of req as AsyncIterable<string>) data+=chunk;
+    const payload: unknown = JSON.parse(data);
     const reply=replies[requests.length];
-    requests.push(payload);
+    requests.push(payload as FixtureRequest);
     if (!reply) { res.writeHead(400); res.end('Unexpected extra model request'); return; }
-    const delta=reply.name
+    const toolCall = 'name' in reply;
+    const delta=toolCall
       ? {tool_calls:[{index:0,id:`call_${requests.length}`,type:'function',function:reply}]}
       : {content:JSON.stringify(reply)};
     res.writeHead(200,{'Content-Type':'text/event-stream'});
-    for(const [change,finish_reason] of [[{role:'assistant',...delta},null],[{},reply.name?'tool_calls':'stop']]) {
+    for(const [change,finish_reason] of [[{role:'assistant',...delta},null],[{},toolCall?'tool_calls':'stop']]) {
       res.write(`data: ${JSON.stringify({id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:change,finish_reason}]})}\n\n`);
     }
     res.end('data: [DONE]\n\n');
   });
   server.listen(0,'127.0.0.1'); await once(server,'listening');
-  const provider={baseUrl:`http://127.0.0.1:${server.address().port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture'}]};
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const provider={baseUrl:`http://127.0.0.1:${address.port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture'}]};
   writeFileSync(join(profile,'models.json'),JSON.stringify({providers:{loopback:provider}}));
   const pi=spawn('pi',['--agent-dir',profile,'--mode','rpc','--provider','loopback','--model','fixture','--offline','--no-session','--no-extensions','--no-mcp','--no-context-files','-e',fileURLToPath(new URL('../extension.ts',import.meta.url))],{cwd:dir,stdio:['pipe','pipe','pipe']});
   const exit=once(pi,'exit');let stderr='';pi.stderr.on('data',c=>stderr+=c);
@@ -64,12 +72,13 @@ async function smoke(scoped, supplement = false) {
   try {
     const message = scoped ? '/pipilot start --inspect "repo scope" "my brief.md"' : '/pipilot start "my brief.md" storage.md';
     const lines = createInterface({input:pi.stdout})[Symbol.asyncIterator]();
-    async function prompt(id, message) {
+    async function prompt(id: string, message: string) {
       pi.stdin.write(JSON.stringify({id,type:'prompt',message})+'\n');
       for (;;) {
         const line=await lines.next();
-        assert.equal(line.done,false,'Pi exited before replying');
-        const msg=JSON.parse(line.value);
+        if (line.done) assert.fail('Pi exited before replying');
+        const decoded: unknown = JSON.parse(line.value);
+        const msg = decoded as { id?: string; success?: boolean };
         if(msg.id===id) { assert.equal(msg.success,true,JSON.stringify(msg)); return; }
       }
     }
@@ -98,13 +107,13 @@ async function smoke(scoped, supplement = false) {
     assert.match(JSON.stringify(requests[stages[3]].messages[1]),/Verified against/);
     assert.doesNotMatch(JSON.stringify(requests[stages[3]].messages[1]),/Scratch notes/);
     if (scoped) {
-      const results = index => JSON.stringify(requests[index].messages.filter(m=>m.role==='tool'));
+      const results = (index: number) => JSON.stringify(requests[index].messages.filter(m=>m.role==='tool'));
       assert.match(results(2),/checks\.md/);
       assert.match(results(3),/Scratch notes/);
       assert.match(results(5),/Store drafts locally/);
       assert.match(results(8),/Verify reload/);
-      assert.ok(run.observations['file:repo scope/checks.md']);
-      assert.ok(run.observations['file:repo scope/storage.md']);
+      assert.ok(run.observations?.['file:repo scope/checks.md']);
+      assert.ok(run.observations?.['file:repo scope/storage.md']);
       writeFileSync(join(dir,'repo scope/checks.md'),'Changed after approval.');
       assert.equal(status(dir,id).stage,'stale');
     }

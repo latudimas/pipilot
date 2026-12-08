@@ -14,7 +14,7 @@ Build a runnable Pi 1.8 extension that turns a user-selected brief and explicit 
 ## Verification and handoff
 
 - `npm test`: 16 passing offline tests, including provider error handling, rejection routing, stale outputs, simultaneous writers, and a child process exiting mid-review before another process resumes.
-- `node test/pi-smoke.mjs`: passed using the installed Pi 1.8.0 CLI, a temporary profile and a loopback model fixture. Confirmed command dispatch, quoted brief paths, tool-free model requests, distinct review instructions and a ready handoff.
+- The Pi smoke test (now `node test/pi-smoke.ts`) passed using the installed Pi 1.8.0 CLI, a temporary profile and a loopback model fixture. Confirmed command dispatch, quoted brief paths, tool-free model requests, distinct review instructions and a ready handoff.
 - Design check: validation covers requirements *listed in the plan*. Detecting requirements omitted from the brief-to-plan translation is the reviewer's job, not a property of the graph checker.
 - Deliberate scope limit: no paid-provider quality evaluation or formal proof was run. Next useful check: run a real project brief, read `REVIEW.md`, and judge whether the reviewer catches a meaningful omission before adding more stages.
 

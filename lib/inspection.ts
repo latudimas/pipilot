@@ -4,16 +4,21 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 const FILE_LIMIT = 64 * 1024, BYTE_BUDGET = 192 * 1024, RECORD_LIMIT = 128;
 export const INSPECTION_CALL_LIMIT = 24;
-const hash = value => createHash('sha256').update(value).digest('hex');
-const visible = name => !name.startsWith('.') && !/[\x00-\x1f\x7f\\:]/.test(name);
+type PathKind = 'file' | 'directory';
+interface DirectoryEntry { name: string; kind: PathKind }
+export type ObservationDigests = Record<string, string>;
+export type Inspection = ReturnType<typeof createInspection>['tools'];
 
-function repoPath(name) {
+const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+const visible = (name: string) => !name.startsWith('.') && !/[\x00-\x1f\x7f\\:]/.test(name);
+
+function repoPath(name: unknown) {
   if (typeof name !== 'string' || !name || name.length > 512 || isAbsolute(name)) throw new Error('Expected a workspace-relative path');
   const parts = name.split('/').filter(part => part && part !== '.');
   if (parts.some(part => !visible(part))) throw new Error('Hidden paths and parent traversal are not inspectable');
   return parts.join('/') || '.';
 }
-function locate(root, name, kind) {
+function locate(root: string, name: string, kind: PathKind) {
   const path = resolve(root, name);
   const rel = relative(root, path);
   if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw new Error('Path is outside the workspace');
@@ -24,13 +29,13 @@ function locate(root, name, kind) {
   } catch { throw new Error(`Expected an existing ${kind} without symlinks: ${name}`); }
   return path;
 }
-export function inspectionScope(root, name) {
+export function inspectionScope(root: string, name: string) {
   const scope = repoPath(name);
   locate(root, scope, 'directory');
   return scope;
 }
 
-function file(root, name) {
+function file(root: string, name: string) {
   const path = locate(root, name, 'file');
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -47,11 +52,12 @@ function file(root, name) {
     return data.subarray(0, size);
   } finally { closeSync(fd); }
 }
-function directory(root, name) {
+function directory(root: string, name: string): DirectoryEntry[] {
   const dir = opendirSync(locate(root, name, 'directory'));
   try {
-    const entries = [];
-    for (let scanned = 0, entry; (entry = dir.readSync());) {
+    const entries: DirectoryEntry[] = [];
+    let scanned = 0;
+    for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
       if (++scanned > 1000) throw new Error('Directory is too large to list; use a narrower path');
       if (!visible(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
       if (entries.length === 200) throw new Error('Directory is too large to list; use a narrower path');
@@ -60,10 +66,10 @@ function directory(root, name) {
     return entries.sort((a, b) => a.name < b.name ? -1 : Number(a.name !== b.name));
   } finally { dir.closeSync(); }
 }
-const directoryDigest = entries => hash(JSON.stringify(entries));
+const directoryDigest = (entries: DirectoryEntry[]) => hash(JSON.stringify(entries));
 
 // Keys are controller-generated, never taken from a worker's claims or citations.
-export function changedObservation(root, observations = {}) {
+export function changedObservation(root: string, observations: ObservationDigests = {}) {
   for (const [key, digest] of Object.entries(observations)) {
     const colon = key.indexOf(':'), kind = key.slice(0, colon), name = key.slice(colon + 1);
     try {
@@ -74,16 +80,16 @@ export function changedObservation(root, observations = {}) {
   }
 }
 
-export function createInspection(root, scope, accepted = {}) {
+export function createInspection(root: string, scope: string, accepted: ObservationDigests = {}) {
   const observations = { ...accepted };
   let records = Object.keys(observations).length, calls = 0, bytes = 0;
-  function checkedPath(name) {
+  function checkedPath(name: string) {
     if (++calls > INSPECTION_CALL_LIMIT) throw new Error('Inspection call budget exhausted');
     const path = repoPath(name);
     if (scope !== '.' && path !== scope && !path.startsWith(scope + '/')) throw new Error('Path is outside the inspection scope');
     return path;
   }
-  function remember(kind, path, digest, cost) {
+  function remember(kind: PathKind, path: string, digest: string, cost: number) {
     bytes += cost;
     if (bytes > BYTE_BUDGET) throw new Error('Inspection byte budget exhausted');
     const key = `${kind}:${path}`;
@@ -95,7 +101,7 @@ export function createInspection(root, scope, accepted = {}) {
       throw new Error(`Inspected evidence changed: ${path}`);
     }
   }
-  function read(path) {
+  function read(path: string) {
     const data = file(root, path);
     if (data.includes(0)) throw new Error('Expected a UTF-8 text file');
     const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
@@ -105,16 +111,16 @@ export function createInspection(root, scope, accepted = {}) {
   return {
     observations,
     tools: {
-      readFile(name) {
+      readFile(name: string) {
         const path = checkedPath(name);
         return { path, text: read(path) };
       },
-      listDir(name) {
+      listDir(name: string) {
         const path = checkedPath(name), entries = directory(root, path);
         remember('directory', path, directoryDigest(entries), Buffer.byteLength(JSON.stringify(entries)));
         return { path, entries };
       },
-      searchText(name, query) {
+      searchText(name: string, query: string) {
         const path = checkedPath(name);
         if (typeof query !== 'string' || !query.trim() || query.length > 256 || /[\r\n]/.test(query)) throw new Error('Expected a nonempty literal query (≤256 characters) on one line');
         const matches = [];

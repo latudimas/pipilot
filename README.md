@@ -8,7 +8,7 @@ brief + evidence → intake → [explore → cross-check] → synthesize → rev
 
 ## Try it
 
-Use Pi 1.8.0 and Node.js 22.19+ with `node:sqlite`. No npm dependencies or build step.
+Use Pi 1.8.0 and Node.js 22.19+ with `node:sqlite`. No build or project dependency install is needed to load the extension; Pi supplies its host APIs, and Node can run the controller's erasable TypeScript directly.
 
 ```sh
 git clone https://github.com/latudimas/pipilot.git
@@ -75,8 +75,10 @@ The controller validates unique IDs, dependency references, acyclicity, nonempty
 ## Verify
 
 ```sh
+npm ci                   # developer dependencies for static type checking
+npm run typecheck        # strict TypeScript, no explicit any and no generated JS
 npm test                 # controller, DAG checks, stale detection, recovery, locking
-node test/pi-smoke.mjs   # real Pi CLI, temporary profile, loopback model fixture
+node test/pi-smoke.ts    # real Pi CLI, temporary profile, loopback model fixture
 ```
 
 Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider response quality and formal correctness are not claimed.

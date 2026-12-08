@@ -3,13 +3,7 @@ import {
   type ExtensionCommandContext, type ResourceLoader,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { INSPECTION_CALL_LIMIT } from './inspection.mjs';
-
-type Inspection = {
-  readFile(path: string): unknown;
-  listDir(path: string): unknown;
-  searchText(path: string, query: string): unknown;
-};
+import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 
 const path = Type.String({ description: 'Workspace-relative path within the inspection scope' });
 const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {} });

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,15 +6,16 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { advance, start, status } from '../lib/run.mjs';
-import { parseReply, validatePlan } from '../lib/contract.mjs';
+import { advance, start, status } from '../lib/run.ts';
+import { parseReply, validatePlan, type Plan, type Question, type WorkerStage } from '../lib/contract.ts';
 
-const plan = { requirements: [{id:'R1',text:'Keep drafts'}], units:[{id:'save', summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reopen the app and read the same draft']}] };
+const plan: Plan = { requirements: [{id:'R1',text:'Keep drafts'}], units:[{id:'save', summary:'Persist drafts',requires:['R1'],dependsOn:[],checks:['Reopen the app and read the same draft']}] };
 const synthesis = JSON.stringify({design:'Store drafts locally.',plan});
-const intake = (questions = []) => JSON.stringify({ requirements: plan.requirements, questions });
-const review = verdict => JSON.stringify({verdict,report:'R1: check persistence on reopen.'});
-const happyPath = stage => ({ intake: intake(), synthesize: synthesis, review: review('approve') })[stage];
-function workspace(t) {
+const intake = (questions: Question[] = []) => JSON.stringify({ requirements: plan.requirements, questions });
+const review = (verdict: string) => JSON.stringify({verdict,report:'R1: check persistence on reopen.'});
+const defaults: Partial<Record<WorkerStage, string>> = { intake: intake(), synthesize: synthesis, review: review('approve') };
+const happyPath = (stage: WorkerStage) => defaults[stage] ?? assert.fail(`Unexpected stage: ${stage}`);
+function workspace(t: TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pipilot-test-')));
   t.after(() => rmSync(cwd,{recursive:true,force:true}));
   writeFileSync(join(cwd,'brief.md'),'Keep drafts');
@@ -26,7 +27,7 @@ test('zero-question intake fast-path uses the immutable brief and evidence, then
   const id = start(cwd,'brief.md',['notes.md']);
   writeFileSync(join(cwd,'brief.md'),'new source');
   writeFileSync(join(cwd,'notes.md'),'changed evidence');
-  const stages = [];
+  const stages: WorkerStage[] = [];
   const result = await advance(cwd,id,async ({stage,input}) => {
     stages.push(stage); assert.equal(input.brief.text,'Keep drafts');
     assert.deepEqual(input.evidence,[{path:'notes.md',text:'Use local storage'}]);
@@ -42,7 +43,8 @@ test('zero-question intake fast-path uses the immutable brief and evidence, then
     return happyPath(stage);
   });
   assert.equal(result.stage,'ready',result.note); assert.deepEqual(stages,['intake','synthesize','review']);
-  assert.deepEqual(JSON.parse(readFileSync(join(result.dir,'r1/plan.json'))),plan);
+  const storedPlan: unknown = JSON.parse(readFileSync(join(result.dir,'r1/plan.json'),'utf8'));
+  assert.deepEqual(storedPlan,plan);
   assert.equal((await advance(cwd,id,()=>assert.fail('terminal state must not call model'))).stage,'ready');
 });
 test('changed accepted artifact makes status and resume stale', async t => {
@@ -53,10 +55,10 @@ test('changed accepted artifact makes status and resume stale', async t => {
   assert.equal((await advance(cwd,id,()=>assert.fail())).stage,'stale');
 });
 test('rejected design routes once with feedback, preserving original revision',async t=>{
-  const cwd=workspace(t),id=start(cwd,'brief.md');const stages=[];
+  const cwd=workspace(t),id=start(cwd,'brief.md');const stages: WorkerStage[]=[];
   const result=await advance(cwd,id,({stage,input})=>{
     stages.push(stage);
-    if(stage==='synthesize' && stages.length===4) assert.match(input.previous.feedback,/Verdict: revise/);
+    if(stage==='synthesize' && stages.length===4) assert.match(input.previous?.feedback ?? '',/Verdict: revise/);
     return stages.length===3?review('revise_design'):happyPath(stage);
   });
   assert.deepEqual(stages,['intake','synthesize','review','synthesize','review']);
@@ -79,7 +81,7 @@ test('transient provider failure during review retries only review',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
   const first=await advance(cwd,id,({stage})=>{if(stage==='review')throw new Error('provider unavailable');return happyPath(stage)});
   assert.equal(first.stage,'review');assert.match(first.note,/provider unavailable/);
-  const calls=[];const final=await advance(cwd,id,({stage})=>{calls.push(stage);return review('approve')});
+  const calls: WorkerStage[]=[];const final=await advance(cwd,id,({stage})=>{calls.push(stage);return review('approve')});
   assert.deepEqual(calls,['review']);assert.equal(final.stage,'ready');
 });
 test('a missing decision is a blocker, not an execution error',async t=>{
@@ -89,34 +91,34 @@ test('a missing decision is a blocker, not an execution error',async t=>{
 });
 test('process exit during review releases lock; resume skips accepted synthesis',async t=>{
   const cwd=workspace(t), id=start(cwd,'brief.md');
-  const code=`import {advance} from ${JSON.stringify(new URL('../lib/run.mjs',import.meta.url).href)}; await advance(${JSON.stringify(cwd)},${JSON.stringify(id)},({stage})=>{if(stage==='review')process.exit(42);return stage==='intake'?${JSON.stringify(intake())}:${JSON.stringify(synthesis)}})`;
+  const code=`import {advance} from ${JSON.stringify(new URL('../lib/run.ts',import.meta.url).href)}; await advance(${JSON.stringify(cwd)},${JSON.stringify(id)},({stage})=>{if(stage==='review')process.exit(42);return stage==='intake'?${JSON.stringify(intake())}:${JSON.stringify(synthesis)}})`;
   const p=spawnSync(process.execPath,['--input-type=module','-e',code],{encoding:'utf8'});
   assert.equal(p.status,42,p.stderr); assert.equal(status(cwd,id).stage,'review');
   const r=await advance(cwd,id,({stage})=>{assert.equal(stage,'review');return review('approve')});assert.equal(r.stage,'ready');
 });
 test('only one controller may work on a run at once',async t=>{
-  const cwd=workspace(t),id=start(cwd,'brief.md');let release;
-  const gate=new Promise(resolve=>{release=resolve});
+  const cwd=workspace(t),id=start(cwd,'brief.md');let release: () => void = () => assert.fail('Gate not initialized');
+  const gate=new Promise<void>(resolve=>{release=resolve});
   const first=advance(cwd,id,async ({stage})=>{await gate;return happyPath(stage)});
   try { assert.equal(status(cwd,id).stage,'intake');await assert.rejects(advance(cwd,id,()=>assert.fail()),/already active/); }
   finally {release();}assert.equal((await first).stage,'ready');
 });
-const question = (id, name) => ({ id, question: `What is the ${name} behavior?`, scope: 'storage.md' });
+const question = (id: string, name: string | number): Question => ({ id, question: `What is the ${name} behavior?`, scope: 'storage.md' });
 const questions = [question('Q1','save'), question('Q2','delete')];
-const finding = text => ({ text, citations: [{path:'storage.md',quote:'Draft save and delete'}], assumptions: [], gaps: [] });
-const explore = (...findings) => JSON.stringify({findings, transcript:'Untrusted exploration transcript'});
-const crossCheck = (verdict, notes) => JSON.stringify({verdict,notes,transcript:'Untrusted cross-check transcript'});
+const finding = (text: string) => ({ text, citations: [{path:'storage.md',quote:'Draft save and delete'}], assumptions: [], gaps: [] });
+const explore = (...findings: unknown[]) => JSON.stringify({findings, transcript:'Untrusted exploration transcript'});
+const crossCheck = (verdict: string, notes: string) => JSON.stringify({verdict,notes,transcript:'Untrusted cross-check transcript'});
 
 test('content rejection reruns only its question; synthesis sees only the accepted research and notes',async t=>{
   const cwd = workspace(t);
   writeFileSync(join(cwd,'storage.md'),'Draft save and delete; unrelated notes.');
   const id = start(cwd,'brief.md',['storage.md']);
-  const calls = [];
+  const calls: [WorkerStage, string | undefined][] = [];
   const result = await advance(cwd,id,({stage,input,system})=>{
     calls.push([stage,input.question?.id]);
     if (stage === 'intake') return intake(questions);
     if (stage === 'explore') {
-      if (input.question.id === 'Q1') return explore(finding('save observed'));
+      if (input.question?.id === 'Q1') return explore(finding('save observed'));
       if (input.feedback) {
         assert.equal(input.feedback,'Check deletion at restart');
         return explore(finding('correct delete'));
@@ -125,9 +127,10 @@ test('content rejection reruns only its question; synthesis sees only the accept
     }
     if (stage === 'cross_check') {
       assert.match(system,/Independently cross-check/);
-      assert.equal(input.evidence[0].text,'Draft save and delete; unrelated notes.');
+      assert.equal(input.evidence?.[0].text,'Draft save and delete; unrelated notes.');
       assert.deepEqual(Object.keys(input).sort(),['brief','evidence','finding','question']);
-      assert.equal(input.finding.privateNotes,undefined);
+      assert.ok(input.finding);
+      assert.ok(!Object.hasOwn(input.finding,'privateNotes'));
       if (input.finding.text === 'disputed delete') return crossCheck('revise','Check deletion at restart');
       return crossCheck('accept',`Verified: ${input.finding.text}`);
     }
@@ -163,21 +166,21 @@ for (const [label, fail] of Object.entries({
   const first=await advance(cwd,id,({stage,input})=>{
     if(stage==='intake')return intake([questions[0]]);
     if(stage==='explore')return explore(finding('first'),finding('second'));
-    if(input.finding.text==='first')return crossCheck('accept','First checked');
+    if(input.finding?.text==='first')return crossCheck('accept','First checked');
     return fail();
   });
   assert.equal(first.stage,'cross_check');
   assert.equal(first.failures,1);
   assert.ok(first.files['research/q1/a1/cross-check-f1.json']);
   assert.equal(first.files['research/q1/accepted.json'],undefined);
-  const calls=[];
+  const calls: WorkerStage[]=[];
   const result=await advance(cwd,id,({stage,input})=>{
     calls.push(stage);
     if(stage==='cross_check') {
-      assert.equal(input.finding.text,'second');
+      assert.equal(input.finding?.text,'second');
       return crossCheck('accept','Second checked');
     }
-    if(stage==='synthesize') assert.deepEqual(input.research[0].findings.map(f=>f.notes),['First checked','Second checked']);
+    if(stage==='synthesize') assert.deepEqual(input.research?.[0].findings.map(f=>f.notes),['First checked','Second checked']);
     return happyPath(stage);
   });
   assert.equal(result.stage,'ready',result.note);
@@ -186,7 +189,7 @@ for (const [label, fail] of Object.entries({
 
 for (const verdict of ['revise','blocked']) test(`cross-check ${verdict} cannot bypass the research gate`,async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
-  const calls=[];
+  const calls: WorkerStage[]=[];
   const result=await advance(cwd,id,({stage})=>{
     calls.push(stage);
     if(stage==='intake')return intake([questions[0]]);
@@ -214,16 +217,14 @@ test('changing accepted research prevents synthesis on resume',async t=>{
 
 test('legacy draft runs still use their frozen prompts and revision route',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
-  const {dir,...state}=status(cwd,id);
-  delete state.id;
-  delete state.reviewContract;
+  const {dir,id: _id,reviewContract: _reviewContract,...state}=status(cwd,id);
   const oldPack=JSON.stringify({shared:'old shared',draft:'old draft',review:'old review'});
   writeFileSync(join(dir,'prompts.json'),oldPack);
   state.stage='draft';
   state.files['prompts.json']=createHash('sha256').update(oldPack).digest('hex');
   const db=new DatabaseSync(join(dir,'journal.sqlite'));
   try { db.prepare('UPDATE events SET state=? WHERE seq=1').run(JSON.stringify(state)); } finally { db.close(); }
-  const stages=[];
+  const stages: WorkerStage[]=[];
   const result=await advance(cwd,id,({stage,system})=>{
     stages.push(stage);
     assert.equal(system,`old shared\nold ${stage}`);
@@ -240,11 +241,11 @@ for (const [label,text,stage] of [
   ['no scope',intake([{...questions[0],scope:''}]),'intake'],
   ['too many questions',intake(Array.from({length:9},(_,i)=>question(`Q${i}`,i))),'intake'],
   ['empty findings',explore(),'explore'],
-  ['too many findings',explore(...Array(5).fill(finding('claim'))),'explore'],
+  ['too many findings',explore(...Array.from({length:5},()=>finding('claim'))),'explore'],
   ['missing citation quote',explore({...finding('claim'),citations:[{path:'storage.md'}]}),'explore'],
   ['missing assumptions',explore({...finding('claim'),assumptions:undefined}),'explore'],
   ['missing discrepancy notes',crossCheck('revise',''),'cross_check'],
-]) test(`reject invalid research result: ${label}`,()=>assert.throws(()=>parseReply(text,stage),/Invalid worker result/));
+] as const) test(`reject invalid research result: ${label}`,()=>assert.throws(()=>parseReply(text,stage),/Invalid worker result/));
 
 test('reject paths escaping the workspace or run root',t=>{
   const cwd=workspace(t);symlinkSync('/etc/hosts',join(cwd,'link'));
@@ -255,4 +256,4 @@ for(const [label,corrupt] of Object.entries({
   cycle:p=>p.units[0].dependsOn.push('save'), dangling:p=>p.units[0].dependsOn.push('other'),
   uncovered:p=>p.requirements.push({id:'R2',text:'Other'}), missingCheck:p=>p.units[0].checks=[],
   duplicate:p=>p.units.push(p.units[0]), unknownRequirement:p=>p.units[0].requires=['Rx'],
-}))test(`reject invalid plan: ${label}`,()=>{const p=structuredClone(plan);corrupt(p);assert.throws(()=>validatePlan(p),/Invalid worker result/)});
+} satisfies Record<string, (plan: Plan) => void>))test(`reject invalid plan: ${label}`,()=>{const p=structuredClone(plan);corrupt(p);assert.throws(()=>validatePlan(p),/Invalid worker result/)});

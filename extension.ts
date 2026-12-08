@@ -1,8 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
-import { advance, start, status } from './lib/run.mjs';
+import { advance, start, status } from './lib/run.ts';
 import { inspectWithPi } from './lib/worker.ts';
 
-type Inspection = Parameters<typeof inspectWithPi>[3];
 const usage = '/pipilot start [--inspect <directory>] <brief> [evidence-file ...] | status <run-id> | resume <run-id> [new-evidence-file ...]';
 
 function argumentsOf(line: string): string[] {
@@ -38,7 +37,7 @@ export default function pipilot(pi: ExtensionAPI) {
         const id = verb === 'start' ? start(ctx.cwd, target, sources, { inspectPath }) : target;
         if (verb === 'start') report(pi, `PiPilot run ${id} created. Resume with /pipilot resume ${id}`);
         const run = verb === 'status' ? status(ctx.cwd, id) : await advance(ctx.cwd, id,
-          async ({ system, input, inspection }: { system: string; input: unknown; inspection?: Inspection }) => {
+          async ({ system, input, inspection }) => {
             const timeout = AbortSignal.timeout(180_000);
             const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
             if (inspection) return inspectWithPi(ctx, system, input, inspection, signal);
@@ -48,7 +47,7 @@ export default function pipilot(pi: ExtensionAPI) {
             }, { signal });
             if (response.stopReason !== 'stop') throw new Error(`Model call ended with ${response.stopReason}`);
             return response.content.filter(c => c.type === 'text').map(c => c.text).join('');
-          }, (message: string) => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`),
+          }, message => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`),
           { evidencePaths: verb === 'resume' ? sources : [] });
         const hint = run.stage === 'blocked' && run.recovery ? `\nAdd evidence or a decision note: /pipilot resume ${id} <file> [...]` : '';
         report(pi, `PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${hint}\nRun directory: ${run.dir}`);
