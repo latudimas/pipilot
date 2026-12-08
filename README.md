@@ -28,9 +28,26 @@ In Pi, select an authenticated model and run:
 
 To try it from another repo, launch Pi **in that repo** with `pi -e /absolute/path/to/pipilot/extension.ts`. Paths for the brief and evidence are relative to that workspace. For example: `/pipilot start "docs/draft brief.md" src/storage.ts tests/storage.test.ts`. For ongoing use, Pi also accepts a local package path: `pi install /absolute/path/to/pipilot` (opt-in; not required).
 
-**What gets sent:** PiPilot uses the currently selected Pi model for each stage, in a fresh context without conversation history. By default it sends only the supplied files and stage inputs. Explicitly include applicable project instructions and relevant code as evidence; don’t include secrets. Up to eight evidence files, 64 KiB per file and 96 KiB total serialized input.
+**What gets sent:** By default, PiPilot uses the currently selected Pi model and thinking level for each stage, in a fresh context without conversation history. See [per-stage models](#per-stage-models) to choose a different model or thinking level for a stage. By default it sends only the supplied files and stage inputs. Explicitly include applicable project instructions and relevant code as evidence; don’t include secrets. Up to eight evidence files, 64 KiB per file and 96 KiB total serialized input.
 
 Intake normalizes requirements and can open up to eight research questions. Each question gets an exploration stage, and each finding (up to four per question) gets a separate cross-check against the available sources. Synthesis sees only the accepted findings and cross-check notes as research input, not rejected findings, worker transcripts, or the raw evidence files. If intake returns no questions, synthesis uses the supplied evidence directly. A fast-path run takes three calls; researched runs add at least two per question. A design-only revision adds a synthesis and review call; an evidence revision also adds calls for its new research. Provider charges may apply.
+
+## Per-stage models
+
+Each stage runs as an isolated worker inside the extension. Tool-free stages make a single model completion. Stages with inspection tools run an in-memory Pi agent session. Pi has no built-in subagents, so PiPilot dispatches these workers itself, and you can give any stage its own model or thinking level when you start a run:
+
+```text
+/pipilot start --model review=anthropic/claude-opus-5-5:high --thinking synthesize=high brief.md
+/pipilot start --model explore=openai/gpt-5-mini --model cross-check=openai/gpt-5-mini --inspect src brief.md
+```
+
+- Stages: `intake`, `explore`, `cross-check`, `synthesize`, `review`. Thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+- `--model` takes an exact `provider/model-id`, as shown by `/model`, with an optional `:<thinking>` suffix. A model must have configured credentials when the run starts.
+- A stage without settings uses whichever model and thinking level are selected in Pi when that stage runs, including after a `resume`.
+- Settings are frozen with the run. `resume` refuses to continue if a dispatched model is no longer available, and no retry is spent. Providers can clamp a thinking level the model does not support.
+- A different model for `review` gives an independent second opinion, rather than the same model grading its own design.
+
+The journal records which model and thinking level produced each artifact (`producedBy`) and the most recent worker call, including failed ones (`lastWorker`). `REVIEW.md` names the design and review models, and `/pipilot status` shows them for the current revision. Records list the thinking level PiPilot requested, which the provider may have clamped.
 
 ## Scoped repository inspection
 
@@ -49,7 +66,7 @@ Tool results are sent to the selected model. Grant only the directory you want t
   input.json       # frozen brief and initial evidence
   input-s1.json    # new cumulative evidence snapshot after an operator supplement
   prompts.json     # frozen prompt pack
-  journal.sqlite   # stage events, artifact hashes, and inspected path digests
+  journal.sqlite   # stage events, artifact hashes, inspected path digests, and model provenance
   intake.json      # normalized requirements and research questions
   research/q1/a1/explore.json         # first question, first attempt
   research/q1/a1/cross-check-f1.json  # verdict for the first finding
@@ -86,4 +103,4 @@ Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider
 
 ## Scope
 
-PiPilot is inspired by [Meta7](https://gist.github.com/r17x/fb5d68381fa4cc4630b42740f72a1225), r17x's design workflow (a reference copy is in [docs/reference/meta7](docs/reference/meta7/)). The staged pipeline, the separate cross-check and review, the plan invariants and write scopes, and the inverted-contract check rules are adapted from it. [PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, not separate models or human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, formal proof engine, or `apply` command in this version. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.
+PiPilot is inspired by [Meta7](https://gist.github.com/r17x/fb5d68381fa4cc4630b42740f72a1225), r17x's design workflow (a reference copy is in [docs/reference/meta7](docs/reference/meta7/)). The staged pipeline, the separate cross-check and review, the plan invariants and write scopes, and the inverted-contract check rules are adapted from it. Meta7 assigns a fixed model tier to each wave. PiPilot does not hard-code model tiers, because Pi works with many providers; you set a model per stage instead. [PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, and they use the same model unless you set per-stage models. They are not human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, formal proof engine, or `apply` command in this version. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.

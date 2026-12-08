@@ -12,6 +12,8 @@ import { status } from '../lib/run.ts';
 const plan = {requirements:[{id:'R1',text:'Keep drafts'}],invariants:[{id:'INV1',text:'A saved draft is never lost'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],invariants:['INV1'],scope:['src/drafts'],dependsOn:[],checks:['Draft survives reload']}]};
 const tool = (name: string, args: Record<string, string>) => ({name,arguments:JSON.stringify(args)});
 interface FixtureRequest {
+  model: string;
+  reasoning_effort?: string;
   messages: { role: string; content: unknown }[];
   tools?: { function: { name: string } }[];
 }
@@ -63,13 +65,16 @@ async function smoke(scoped: boolean, supplement = false) {
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const provider={baseUrl:`http://127.0.0.1:${address.port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture'}]};
+  const provider={baseUrl:`http://127.0.0.1:${address.port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture',reasoning:true},{id:'fixture-review',reasoning:true}]};
   writeFileSync(join(profile,'models.json'),JSON.stringify({providers:{loopback:provider}}));
   const pi=spawn('pi',['--agent-dir',profile,'--mode','rpc','--provider','loopback','--model','fixture','--offline','--no-session','--no-extensions','--no-mcp','--no-context-files','-e',fileURLToPath(new URL('../extension.ts',import.meta.url))],{cwd:dir,stdio:['pipe','pipe','pipe']});
   const exit=once(pi,'exit');let stderr='';pi.stderr.on('data',c=>stderr+=c);
   const timer=setTimeout(()=>pi.kill('SIGKILL'),30000);
   try {
-    const message = scoped ? '/pipilot start --inspect "repo scope" "my brief.md"' : '/pipilot start "my brief.md" storage.md';
+    const dispatched = !scoped && !supplement;
+    const message = scoped ? '/pipilot start --inspect "repo scope" "my brief.md"'
+      : dispatched ? '/pipilot start --model review=loopback/fixture-review:high --thinking synthesize=low "my brief.md" storage.md'
+      : '/pipilot start "my brief.md" storage.md';
     const lines = createInterface({input:pi.stdout})[Symbol.asyncIterator]();
     async function prompt(id: string, message: string) {
       pi.stdin.write(JSON.stringify({id,type:'prompt',message})+'\n');
@@ -105,6 +110,12 @@ async function smoke(scoped: boolean, supplement = false) {
     }
     assert.match(JSON.stringify(requests[stages[3]].messages[1]),/Verified against/);
     assert.doesNotMatch(JSON.stringify(requests[stages[3]].messages[1]),/Scratch notes/);
+    if (dispatched) {
+      assert.deepEqual(requests.map(r=>r.model),['fixture','fixture','fixture','fixture','fixture-review']);
+      assert.deepEqual(requests.map(r=>r.reasoning_effort),['medium','medium','medium','low','high']);
+      assert.deepEqual(run.producedBy?.['r1/REVIEW.md'],{provider:'loopback',id:'fixture-review',thinking:'high'});
+      assert.deepEqual(run.producedBy?.['r1/plan.json'],{provider:'loopback',id:'fixture',thinking:'low'});
+    }
     if (scoped) {
       const results = (index: number) => JSON.stringify(requests[index].messages.filter(m=>m.role==='tool'));
       assert.match(results(2),/checks\.md/);

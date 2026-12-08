@@ -40,6 +40,7 @@
 - `lib/contract.ts`: worker reply schemas and plan validation.
 - `lib/errors.ts`: tagged errors shared by all modules.
 - `lib/inspection.ts` and `lib/worker.ts`: scoped file access and isolated Pi workers.
+- `lib/dispatch.ts`: per-stage model and thinking settings, and the model provenance schemas.
 - `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs.
 
 ## Journal invariants

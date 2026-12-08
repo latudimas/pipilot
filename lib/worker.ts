@@ -5,6 +5,7 @@ import {
 import { Type } from 'typebox';
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
+import type { StageDispatch, ThinkingLevel, WorkerModel } from './dispatch.ts';
 import { workerCall, WorkerFailed } from './errors.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 import { StageWorker, type WorkerInput } from './run.ts';
@@ -14,9 +15,26 @@ const path = Type.String({ description: 'Workspace-relative path within the insp
 const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {} });
 
 type Model = NonNullable<ExtensionCommandContext['model']>;
-const noModel = () => new WorkerFailed({ message: 'Select a model with /model first' });
+interface StageModel { readonly model: Model; readonly thinking: ThinkingLevel | undefined }
 
-function openSession(ctx: ExtensionCommandContext, model: Model, system: string, inspection: Inspection) {
+function stageModel(ctx: ExtensionCommandContext, dispatch: StageDispatch | undefined): StageModel | undefined {
+  const model = dispatch?.model ? ctx.modelRegistry.find(dispatch.model.provider, dispatch.model.id) : ctx.model;
+  return model && { model, thinking: dispatch?.thinking ?? ctx.thinkingLevel };
+}
+
+const describeStageModel = ({ model, thinking }: StageModel): WorkerModel =>
+  thinking ? { provider: model.provider, id: model.id, thinking } : { provider: model.provider, id: model.id };
+
+const requireStageModel = (ctx: ExtensionCommandContext, dispatch: StageDispatch | undefined): Effect.Effect<StageModel, WorkerFailed> => {
+  const resolved = stageModel(ctx, dispatch);
+  if (resolved) return Effect.succeed(resolved);
+  const message = dispatch?.model
+    ? `Model ${dispatch.model.provider}/${dispatch.model.id} is no longer available`
+    : 'Select a model with /model first';
+  return Effect.fail(new WorkerFailed({ message }));
+};
+
+function openSession(ctx: ExtensionCommandContext, { model, thinking }: StageModel, system: string, inspection: Inspection) {
   const customTools = [
     defineTool({
       name: 'read_file', label: 'Read file', description: 'Read a regular UTF-8 text file up to 64 KiB within the inspection scope.',
@@ -58,7 +76,7 @@ function openSession(ctx: ExtensionCommandContext, model: Model, system: string,
     reload: async () => {},
   };
   return createAgentSession({
-    cwd: ctx.cwd, agentDir: getAgentDir(), model, thinkingLevel: ctx.thinkingLevel,
+    cwd: ctx.cwd, agentDir: getAgentDir(), model, thinkingLevel: thinking,
     tools: customTools.map(tool => tool.name), customTools, resourceLoader,
     sessionManager: SessionManager.inMemory(ctx.cwd),
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
@@ -67,12 +85,11 @@ function openSession(ctx: ExtensionCommandContext, model: Model, system: string,
 
 export const inspectWithPi = Effect.fn('inspectWithPi')(function* (
   ctx: ExtensionCommandContext,
+  model: StageModel,
   system: string,
   input: WorkerInput,
   inspection: Inspection,
 ) {
-  const model = ctx.model;
-  if (!model) return yield* noModel();
   const { session } = yield* Effect.acquireRelease(
     workerCall(() => openSession(ctx, model, system, inspection)),
     ({ session }) => Effect.sync(() => session.dispose()),
@@ -95,20 +112,31 @@ export const inspectWithPi = Effect.fn('inspectWithPi')(function* (
   return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
 }, Effect.scoped);
 
-export const completeWithPi = Effect.fn('completeWithPi')(function* (ctx: ExtensionCommandContext, system: string, input: WorkerInput) {
-  const model = ctx.model;
-  if (!model) return yield* noModel();
+export const completeWithPi = Effect.fn('completeWithPi')(function* (
+  ctx: ExtensionCommandContext,
+  { model, thinking }: StageModel,
+  system: string,
+  input: WorkerInput,
+) {
   const timestamp = yield* Clock.currentTimeMillis;
-  const response = yield* workerCall(signal => ctx.modelRegistry.complete(model, {
+  const reasoning = thinking === 'off' ? undefined : thinking;
+  const response = yield* workerCall(signal => ctx.modelRegistry.streamSimple(model, {
     systemPrompt: system,
     messages: [{ role: 'user', content: JSON.stringify(input), timestamp }],
-  }, { signal }));
-  if (response.stopReason !== 'stop') return yield* new WorkerFailed({ message: `Model call ended with ${response.stopReason}` });
+  }, { signal, ...(reasoning && { reasoning }) }).result());
+  if (response.stopReason !== 'stop') {
+    return yield* new WorkerFailed({ message: response.errorMessage || `Model call ended with ${response.stopReason}` });
+  }
   return response.content.filter(part => part.type === 'text').map(part => part.text).join('');
 });
 
 export const piStageWorker = (ctx: ExtensionCommandContext) => StageWorker.of({
-  run: ({ system, input, inspection }) => (inspection ? inspectWithPi(ctx, system, input, inspection) : completeWithPi(ctx, system, input)).pipe(
+  describe: dispatch => Effect.sync(() => {
+    const resolved = stageModel(ctx, dispatch);
+    return resolved && describeStageModel(resolved);
+  }),
+  run: ({ system, input, inspection, dispatch }) => requireStageModel(ctx, dispatch).pipe(
+    Effect.flatMap(model => inspection ? inspectWithPi(ctx, model, system, input, inspection) : completeWithPi(ctx, model, system, input)),
     Effect.timeoutOrElse({
       duration: `${STAGE_TIMEOUT_SECONDS} seconds`,
       orElse: () => Effect.fail(new WorkerFailed({ message: `Model call timed out after ${STAGE_TIMEOUT_SECONDS} seconds` })),

@@ -6,6 +6,7 @@ import * as Effect from 'effect/Effect';
 import * as Predicate from 'effect/Predicate';
 import * as Schema from 'effect/Schema';
 import { AcceptedFinding, Question, WorkerStage } from './contract.ts';
+import { Dispatch, WorkerModel } from './dispatch.ts';
 import { InvalidInput, JournalCorrupt, messageOf, RunBusy, storage, StorageFailed } from './errors.ts';
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -63,6 +64,9 @@ export const JournalState = Schema.Struct({
   note: Schema.String,
   reviewContract: Schema.optionalKey(Count),
   planContract: Schema.optionalKey(Count),
+  dispatch: Schema.optionalKey(Dispatch),
+  lastWorker: Schema.optionalKey(WorkerModel),
+  producedBy: Schema.optionalKey(Schema.Record(Schema.String, WorkerModel)),
   observations: Schema.optionalKey(Digests),
   cursor: Schema.optionalKey(ResearchCursor),
   followups: Schema.optionalKey(Schema.Array(ResearchTask)),

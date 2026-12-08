@@ -11,6 +11,7 @@ import {
   type AnyPlan,
   type DesignReply, type Finding, type Question, type Requirement, type StageResult, type WorkerStage,
 } from './contract.ts';
+import { describeModel, dispatchStage, type Dispatch, type StageDispatch, type WorkerModel } from './dispatch.ts';
 import { InvalidInput, InvalidWorkerResult, JournalCorrupt, StaleRun, storage, workerCall, type WorkerFailed } from './errors.ts';
 import { changedObservationEffect, createInspection, inspectionScopeEffect, type Inspection } from './inspection.ts';
 import {
@@ -41,23 +42,34 @@ export interface StageRequest {
   readonly system: string;
   readonly input: WorkerInput;
   readonly inspection?: Inspection;
+  readonly dispatch?: StageDispatch;
 }
 export interface WorkerRequest extends StageRequest { readonly signal: AbortSignal }
 export type Worker = (request: WorkerRequest) => string | Promise<string>;
 export type Observer = (message: string) => void;
-export interface StartOptions { readonly inspectPath?: string }
-export interface AdvanceOptions { readonly evidencePaths?: ReadonlyArray<string>; readonly signal?: AbortSignal }
+export interface StartOptions { readonly inspectPath?: string; readonly dispatch?: Dispatch }
+export interface AdvanceOptions {
+  readonly evidencePaths?: ReadonlyArray<string>;
+  readonly signal?: AbortSignal;
+  readonly describe?: ModelDescriber;
+}
 export interface RunStatus extends Omit<JournalState, 'stage'> {
   readonly stage: RunStage | 'stale';
   readonly id: string;
   readonly dir: string;
 }
 
+export type ModelDescriber = (dispatch: StageDispatch | undefined) => WorkerModel | undefined;
+
 export class StageWorker extends Context.Service<StageWorker, {
+  readonly describe: (dispatch: StageDispatch | undefined) => Effect.Effect<WorkerModel | undefined>;
   readonly run: (request: StageRequest) => Effect.Effect<string, WorkerFailed>;
 }>()('pipilot/run/StageWorker') {
-  static fromCallback(worker: Worker) {
-    return StageWorker.of({ run: request => workerCall(signal => Promise.resolve(worker({ ...request, signal }))) });
+  static fromCallback(worker: Worker, describe: ModelDescriber = () => undefined) {
+    return StageWorker.of({
+      describe: dispatch => Effect.sync(() => describe(dispatch)),
+      run: request => workerCall(signal => Promise.resolve(worker({ ...request, signal }))),
+    });
   }
 }
 
@@ -248,7 +260,9 @@ const stageInput = Effect.fnUntraced(function* (stage: WorkerStage, state: Journ
   return input;
 });
 
-const applyReply = Effect.fnUntraced(function* (dir: string, state: JournalState, contents: Artifacts, stage: WorkerStage, reply: StageResult) {
+const applyReply = Effect.fnUntraced(function* (
+  dir: string, state: JournalState, contents: Artifacts, stage: WorkerStage, reply: StageResult, model: WorkerModel | undefined,
+) {
   const files: Record<string, string> = { ...state.files };
   let next: RunStage = stage;
   let revision = state.revision, note = state.note, cursor = state.cursor, followups = state.followups;
@@ -340,7 +354,10 @@ const applyReply = Effect.fnUntraced(function* (dir: string, state: JournalState
     note = 'Structural plan checks passed';
   } else if (completed === 'review') {
     const path = `r${state.revision}/REVIEW.md`;
-    yield* save(path, `# Verdict: ${result.verdict}\n\n${result.report}\n`);
+    const designModel = state.producedBy?.[`r${state.revision}/plan.json`];
+    const models = [designModel && `Design: ${describeModel(designModel)}.`, model && `Review: ${describeModel(model)}.`].filter(Boolean);
+    const provenance = models.length ? `${models.join(' ')}\n\n` : '';
+    yield* save(path, `# Verdict: ${result.verdict}\n\n${provenance}${result.report}\n`);
     yield* saveJson(`r${state.revision}/review-result.json`, result);
     const questions = 'questions' in result ? result.questions ?? [] : [];
     const missingPaths = 'missingPaths' in result ? result.missingPaths ?? [] : [];
@@ -404,7 +421,7 @@ export const startEffect = Effect.fn('start')(function* (
   cwd: string,
   briefPath: string,
   evidencePaths: ReadonlyArray<string> = [],
-  { inspectPath }: StartOptions = {},
+  { inspectPath, dispatch }: StartOptions = {},
 ) {
   if (evidencePaths.length > MAX_EVIDENCE_FILES) return yield* new InvalidInput({ message: `Supply at most ${MAX_EVIDENCE_FILES} evidence files` });
   const root = yield* storage(() => realpathSync(cwd));
@@ -423,6 +440,7 @@ export const startEffect = Effect.fn('start')(function* (
   };
   const created: JournalState = {
     stage: 'intake', revision: 1, failures: 0, reviewContract: REVIEW_CONTRACT, planContract: PLAN_CONTRACT, files, note: 'Brief and prompt pack snapshotted',
+    ...(dispatch && { dispatch }),
   };
   yield* withJournal(dir, false, db => Effect.andThen(createJournal(db), recordState(db, 'created', created)));
   return id;
@@ -488,7 +506,10 @@ const prepareWorker = Effect.fnUntraced(function* (stage: WorkerStage, root: str
   const inspection = input.inspectionScope !== undefined && inspectedStages.has(stage)
     ? createInspection(root, input.inspectionScope, state.observations)
     : undefined;
-  const request: StageRequest = { stage, system: `${shared}\n${instructions}`, input, ...(inspection && { inspection: inspection.tools }) };
+  const dispatch = state.dispatch?.[dispatchStage(stage)];
+  const request: StageRequest = {
+    stage, system: `${shared}\n${instructions}`, input, ...(inspection && { inspection: inspection.tools }), ...(dispatch && { dispatch }),
+  };
   return { request, observations: inspection?.observations };
 });
 
@@ -514,13 +535,15 @@ const step = Effect.fn('step')(function* (db: DatabaseSync, root: string, dir: s
   if ('stale' in checked || !isWorkerStage(state.stage)) return false;
   const { contents } = checked, stage = state.stage;
   const { request, observations } = yield* prepareWorker(stage, root, state, contents);
+  const model = yield* (yield* StageWorker).describe(request.dispatch);
+  const worked = model ? { lastWorker: model } : {};
 
   const reply = yield* Effect.result(workerReply(request, state, contents));
   if (Result.isFailure(reply)) {
     const failures = state.failures + 1, exhausted = failures >= MAX_ATTEMPTS;
     const outcome = exhausted ? 'Attempt budget exhausted; start a new run.' : 'Use resume to retry.';
     yield* recordState(db, 'stage_error', {
-      ...state, failures, stage: exhausted ? 'blocked' : stage, note: `${reply.failure.message.slice(0, NOTE_LIMIT)}. ${outcome}`,
+      ...state, ...worked, failures, stage: exhausted ? 'blocked' : stage, note: `${reply.failure.message.slice(0, NOTE_LIMIT)}. ${outcome}`,
     });
     yield* commit(db);
     return false;
@@ -531,7 +554,11 @@ const step = Effect.fn('step')(function* (db: DatabaseSync, root: string, dir: s
     yield* commit(db);
     return false;
   }
-  const next = yield* applyReply(dir, attempted, contents, stage, reply.success);
+  const applied = yield* applyReply(dir, attempted, contents, stage, reply.success, model);
+  const written = Object.keys(applied.files).filter(name => applied.files[name] !== attempted.files[name]);
+  const next: JournalState = model
+    ? { ...applied, ...worked, producedBy: { ...attempted.producedBy, ...Object.fromEntries(written.map(name => [name, model])) } }
+    : applied;
   yield* recordState(db, `${stage}_result`, next);
   yield* commit(db);
   return next.stage !== 'ready' && next.stage !== 'blocked';
@@ -558,9 +585,9 @@ export function status(cwd: string, id: string) {
   return Effect.runSync(statusEffect(cwd, id));
 }
 
-export function advance(cwd: string, id: string, worker: Worker, observe?: Observer, { evidencePaths, signal }: AdvanceOptions = {}) {
+export function advance(cwd: string, id: string, worker: Worker, observe?: Observer, { evidencePaths, signal, describe }: AdvanceOptions = {}) {
   const program = advanceEffect(cwd, id, { evidencePaths }).pipe(
-    Effect.provideService(StageWorker, StageWorker.fromCallback(worker)),
+    Effect.provideService(StageWorker, StageWorker.fromCallback(worker, describe)),
     Effect.provideService(RunObserver, observe ?? (() => {})),
   );
   return Effect.runPromise(program, { signal });
