@@ -27,7 +27,7 @@ const designReplies: Partial<Record<WorkerStage, string>> = {
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
-async function readyRun(t: TestContext, setup?: (cwd: string) => void) {
+async function readyRun(t: TestContext, setup?: (cwd: string) => void, replies = designReplies) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pipilot-apply-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   git(cwd, 'init', '-q', '-b', 'main');
@@ -42,7 +42,7 @@ async function readyRun(t: TestContext, setup?: (cwd: string) => void) {
   git(cwd, 'add', 'brief.md');
   git(cwd, 'commit', '-q', '-m', 'Add brief');
   const id = start(cwd, 'brief.md');
-  const run = await advance(cwd, id, ({ stage }) => designReplies[stage] ?? assert.fail(`Unexpected stage ${stage}`));
+  const run = await advance(cwd, id, ({ stage }) => replies[stage] ?? assert.fail(`Unexpected stage ${stage}`));
   assert.equal(run.stage, 'ready', run.note);
   return { cwd, id };
 }
@@ -50,7 +50,7 @@ async function readyRun(t: TestContext, setup?: (cwd: string) => void) {
 const audit = (verdict: 'pass' | 'fail', findings: Array<{ path?: string; detail: string }> = [], notes: string[] = []) =>
   JSON.stringify({ verdict, findings, notes });
 const approve: AuditCallback = () => audit('pass');
-const apply = (cwd: string, id: string, implement: UnitCallback, options: ApplyOptions & { readonly audit?: AuditCallback } = {}) => {
+const apply = (cwd: string, id: string, implement: UnitCallback, options: ApplyOptions & { readonly audit?: AuditCallback; readonly signal?: AbortSignal } = {}) => {
   const { audit: auditor = approve, ...rest } = options;
   return applyRun(cwd, id, { implement, audit: auditor }, rest);
 };
@@ -435,7 +435,7 @@ test('verify settings are fixed when apply starts and are validated', async t =>
     return reply('Persist drafts', 'Persist drafts');
   }, { verify: ['node check.mjs'] });
   assert.equal(blocked.apply?.status, 'blocked');
-  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['true'] }), /model and verify settings are fixed/);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['true'] }), /model, verify and parallel settings are fixed/);
   await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['node check.mjs'], verifyTimeout: 5 }), /settings are fixed/);
   const run = await apply(cwd, id, request => {
     if (request.input.unit.id === 'store') request.editing.writeFile('src/store.ts', 'export const save = (text: string) => text;\n');
@@ -561,4 +561,161 @@ test('the final check fails when a commit message in the range names the plannin
   const run = await apply(cwd, id, () => assert.fail('units are done'), { audit: () => assert.fail('code findings skip the audit') });
   assert.equal(run.apply?.status, 'blocked');
   assert.match(run.apply?.note ?? '', /Final check failed with 1 finding/);
+});
+
+const widePlan: Plan = {
+  requirements: [{ id: 'R1', text: 'Save drafts' }, { id: 'R2', text: 'Print drafts' }, { id: 'R3', text: 'Sign in' }],
+  invariants: [],
+  units: [
+    { id: 'store', summary: 'Persist drafts', requires: ['R1'], invariants: [], scope: ['src/store.ts'], dependsOn: [], checks: ['A reopened draft matches'] },
+    { id: 'auth', summary: 'Sign users in', requires: ['R3'], invariants: [], scope: ['src/auth.ts'], dependsOn: [], checks: ['A wrong password is refused'] },
+    { id: 'cli', summary: 'Print saved drafts', requires: ['R2'], invariants: [], scope: ['src/cli.ts'], dependsOn: ['store'], checks: ['Printing shows the saved draft'] },
+  ],
+};
+const wideReplies: Partial<Record<WorkerStage, string>> = {
+  ...designReplies,
+  intake: JSON.stringify({ requirements: widePlan.requirements, questions: [] }),
+  synthesize: JSON.stringify({ design: 'Store, auth, and a CLI.', plan: widePlan }),
+};
+const wideSources: Record<string, string> = {
+  store: 'export const save = (text: string) => text;\n',
+  auth: 'export const signIn = (password: string) => password.length > 8;\n',
+  cli: 'import { save } from "./store.ts";\nconsole.log(save("draft"));\n',
+};
+const wideSubjects: Record<string, string> = { store: 'Persist drafts', auth: 'Check passwords on sign-in', cli: 'Print drafts from the command line' };
+const wideWorker: UnitCallback = ({ input, editing }) => {
+  const id = input.unit.id;
+  editing.writeFile(`src/${id === 'store' ? 'store' : id === 'auth' ? 'auth' : 'cli'}.ts`, wideSources[id] ?? '');
+  return reply(`Add ${id}`, wideSubjects[id] ?? '');
+};
+
+function barrier(size: number) {
+  let waiting = 0, release = () => {};
+  const opened = new Promise<void>(resolve => { release = resolve; });
+  return async () => {
+    if (++waiting >= size) release();
+    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('the other worker never started')), 5000).unref());
+    await Promise.race([opened, timeout]);
+  };
+}
+
+test('with --parallel, independent units are implemented and audited at the same time, and committed one by one', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  const implementing = barrier(2), auditing = barrier(2);
+  const order: string[] = [];
+  const run = await apply(cwd, id, async request => {
+    order.push(`implement ${request.input.unit.id}`);
+    if (request.input.unit.id !== 'cli') await implementing();
+    return wideWorker(request);
+  }, {
+    parallel: 2,
+    audit: async ({ input }) => {
+      if (input.kind === 'unit' && input.units[0]?.id !== 'cli') {
+        assert.deepEqual(input.changedFiles, [`src/${input.units[0]?.id}.ts`]);
+        await auditing();
+      }
+      return audit('pass');
+    },
+  });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.equal(run.apply?.parallel, 2);
+  assert.deepEqual(order, ['implement store', 'implement auth', 'implement cli']);
+  assert.deepEqual(subjects(cwd).slice(0, 3), ['Print drafts from the command line', 'Check passwords on sign-in', 'Persist drafts']);
+  for (const [ref, file] of [['HEAD~2', 'src/store.ts'], ['HEAD~1', 'src/auth.ts'], ['HEAD', 'src/cli.ts']]) {
+    assert.equal(git(cwd, 'show', '--name-only', '--format=', ref ?? ''), file);
+  }
+});
+
+test('without --parallel, units run one at a time', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  let running = 0, peak = 0;
+  const run = await apply(cwd, id, async request => {
+    peak = Math.max(peak, ++running);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    running--;
+    return wideWorker(request);
+  });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.equal(peak, 1);
+  assert.equal(run.apply?.parallel, undefined);
+});
+
+test('a unit that blocks does not hold back a unit from the same wave that passed', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  const blocked = await apply(cwd, id, request => {
+    if (request.input.unit.id !== 'auth') return wideWorker(request);
+    request.editing.writeFile('src/auth.ts', '// TODO: check the password\nexport const signIn = () => true;\n');
+    return reply('Add auth', 'Check passwords on sign-in');
+  }, { parallel: 2 });
+  assert.equal(blocked.apply?.status, 'blocked');
+  assert.deepEqual(blocked.apply?.units.map(unit => [unit.id, unit.status]), [['store', 'committed'], ['auth', 'blocked'], ['cli', 'pending']]);
+  assert.equal(subjects(cwd)[0], 'Persist drafts');
+  assert.match(readFileSync(join(cwd, 'src/auth.ts'), 'utf8'), /TODO/);
+  const gates = JSON.parse(readFileSync(join(blocked.dir, 'apply/auth/gates-2.json'), 'utf8'));
+  assert.deepEqual(gates.findings.map((finding: { gate: string }) => finding.gate), ['static']);
+  const run = await apply(cwd, id, wideWorker);
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.deepEqual(subjects(cwd).slice(0, 3), ['Print drafts from the command line', 'Check passwords on sign-in', 'Persist drafts']);
+});
+
+test('an interrupted wave keeps every worker\'s files, and the next apply continues both units from them', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  const controller = new AbortController();
+  const started = barrier(2);
+  await assert.rejects(apply(cwd, id, async ({ input, editing, signal }) => {
+    editing.writeFile(`src/${input.unit.id}.ts`, wideSources[input.unit.id] ?? '');
+    await started();
+    if (input.unit.id === 'auth') return reply('Add auth', 'Check passwords on sign-in');
+    setTimeout(() => controller.abort(), 10);
+    return new Promise<string>((_, reject) => signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true }));
+  }, { parallel: 2, signal: controller.signal }));
+  const interrupted = status(cwd, id);
+  assert.deepEqual(interrupted.apply?.units.map(unit => unit.status), ['pending', 'pending', 'pending']);
+  const resumed: Array<[string, ReadonlyArray<string> | undefined]> = [];
+  const run = await apply(cwd, id, request => {
+    resumed.push([request.input.unit.id, request.input.pendingChanges]);
+    return wideWorker(request);
+  });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.deepEqual(resumed, [['store', ['src/store.ts']], ['auth', ['src/auth.ts']], ['cli', undefined]]);
+});
+
+test('parallel workers never run the verify commands at the same time', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  const lock = join(cwd, '..', `${id}-verify.lock`);
+  t.after(() => rmSync(lock, { force: true }));
+  const verify = [`node -e "const f = require('fs'); try { f.writeFileSync(process.argv[1], '', { flag: 'wx' }) } catch { process.exit(9) } setTimeout(() => f.unlinkSync(process.argv[1]), 200)" ${lock}`];
+  const together = barrier(2);
+  const results: boolean[] = [];
+  const run = await apply(cwd, id, async request => {
+    if (request.input.unit.id !== 'cli') {
+      await together();
+      const checked = await request.checks?.run();
+      results.push(checked?.runs.every(entry => entry.passed) ?? false);
+    }
+    return wideWorker(request);
+  }, { parallel: 2, verify });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.deepEqual(results, [true, true]);
+});
+
+test('a verify failure during a wave names the other units\' files that were present', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  const verify = [`node -e "process.exit(require('fs').existsSync('src/auth.ts') ? 4 : 0)"`];
+  const run = await apply(cwd, id, wideWorker, { parallel: 2, verify });
+  assert.equal(run.apply?.status, 'blocked');
+  const gates = JSON.parse(readFileSync(join(run.dir, 'apply/store/gates-1.json'), 'utf8'));
+  assert.match(gates.findings[0].detail, /^exit 4: [\s\S]*Other units in this wave also had uncommitted changes during this run: src\/auth\.ts/);
+});
+
+test('--parallel is validated and fixed when apply starts', async t => {
+  const { cwd, id } = await readyRun(t, undefined, wideReplies);
+  for (const parallel of [0, 9, 1.5]) {
+    await assert.rejects(apply(cwd, id, () => assert.fail(), { parallel }), /Expected --parallel from 1 to 8/);
+  }
+  const blocked = await apply(cwd, id, () => 'not json', { parallel: 3 });
+  assert.equal(blocked.apply?.parallel, 3);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { parallel: 2 }), /parallel settings are fixed/);
+  const run = await apply(cwd, id, wideWorker, { parallel: 3 });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
 });
