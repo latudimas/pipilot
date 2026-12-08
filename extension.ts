@@ -13,9 +13,9 @@ const usage = [
   '/pipilot status [<run-id>]',
   '/pipilot list',
   '/pipilot resume <run-id> [new-evidence-file ...]',
-  '/pipilot apply <run-id> [--verify "<command>" ...] [--verify-timeout <seconds>] [--model implement=<provider>/<model-id>[:<thinking>]] [--thinking implement=<level>]',
-  'Stages: intake, explore, cross-check, synthesize, review, implement. Unset stages use the current /model and thinking level.',
-  'apply writes and commits each unit of a ready run on the current branch, starting from a clean working tree. Each --verify command must pass before a unit is committed; the settings are fixed when apply first starts.',
+  '/pipilot apply <run-id> [--verify "<command>" ...] [--verify-timeout <seconds>] [--model implement|audit=<provider>/<model-id>[:<thinking>]] [--thinking implement|audit=<level>]',
+  'Stages: intake, explore, cross-check, synthesize, review, implement, audit. Unset stages use the current /model and thinking level.',
+  'apply writes and commits each unit of a ready run on the current branch, starting from a clean working tree. Each --verify command and a read-only audit must pass before a unit is committed, and a final check covers the whole change; the settings are fixed when apply first starts.',
 ].join('\n');
 const isVerb = Schema.is(Schema.Literals(['start', 'status', 'resume']));
 const NOTE_PREVIEW = 80;
@@ -88,7 +88,8 @@ const applySummary = (run: RunStatus) => {
   const done = progress.units.filter(unit => unit.status === 'committed' || unit.status === 'skipped').length;
   const retry = progress.status === 'applied' ? '' : `\nContinue with /pipilot apply ${run.id}`;
   const checks = progress.verify?.length ? `verify: ${progress.verify.join(' ; ')}` : 'no verify commands, so no tests ran';
-  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done · ${checks} · ${progress.note}${retry}`;
+  const final = progress.final ? ` · final check ${progress.final.status}` : '';
+  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done${final} · ${checks} · ${progress.note}${retry}`;
 };
 
 const applyOptions = Effect.fnUntraced(function* (args: Array<string>, ctx: ExtensionCommandContext) {
@@ -109,11 +110,12 @@ const applyOptions = Effect.fnUntraced(function* (args: Array<string>, ctx: Exte
     } else settings.push({ flag, value });
   }
   const dispatch = yield* resolveDispatch(settings, modelCatalog(ctx));
-  if (Object.keys(dispatch ?? {}).some(stage => stage !== 'implement')) {
-    return yield* new InvalidInput({ message: `apply takes --model and --thinking only for implement\n${usage}` });
+  if (Object.keys(dispatch ?? {}).some(stage => stage !== 'implement' && stage !== 'audit')) {
+    return yield* new InvalidInput({ message: `apply takes --model and --thinking only for implement and audit\n${usage}` });
   }
   const options: ApplyOptions = {
     ...(dispatch?.implement && { dispatch: dispatch.implement }),
+    ...(dispatch?.audit && { auditDispatch: dispatch.audit }),
     ...(verify.length && { verify }),
     ...(verifyTimeout !== undefined && { verifyTimeout }),
   };
@@ -139,9 +141,14 @@ const command = Effect.fn('pipilot')(function* (pi: ExtensionAPI, line: string, 
     const options = yield* applyOptions(args, ctx);
     const [id, ...extra] = args;
     if (!id || extra.length) return yield* new InvalidInput({ message: usage });
-    if (!ctx.model && !options.dispatch?.model) return yield* new InvalidInput({ message: 'Select a model with /model first' });
+    if (!ctx.model && (!options.dispatch?.model || !options.auditDispatch?.model)) {
+      return yield* new InvalidInput({ message: 'Select a model with /model first' });
+    }
     const current = yield* statusEffect(ctx.cwd, id);
-    yield* checkDispatch({ implement: current.apply?.dispatch ?? current.dispatch?.implement }, modelCatalog(ctx));
+    yield* checkDispatch({
+      implement: current.apply?.dispatch ?? current.dispatch?.implement,
+      audit: current.apply?.auditDispatch ?? current.dispatch?.audit,
+    }, modelCatalog(ctx));
     yield* report(`Applying PiPilot run ${id}…`);
     const run = yield* applyEffect(ctx.cwd, id, options).pipe(
       Effect.provideService(UnitWorker, piUnitWorker(ctx)),

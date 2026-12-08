@@ -56,7 +56,7 @@ const Recovery = Schema.Struct({
 export type Recovery = typeof Recovery.Type;
 export type ResearchRequest = Omit<Recovery, 'stage' | 'evidenceRevision'>;
 
-export const UnitStatus = Schema.Literals(['pending', 'implementing', 'committing', 'committed', 'skipped', 'blocked']);
+export const UnitStatus = Schema.Literals(['pending', 'implementing', 'auditing', 'committing', 'committed', 'skipped', 'blocked']);
 export type UnitStatus = typeof UnitStatus.Type;
 
 export const UnitProgress = Schema.Struct({
@@ -68,6 +68,7 @@ export const UnitProgress = Schema.Struct({
   message: Schema.optionalKey(Schema.String),
   commit: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(WorkerModel),
+  auditModel: Schema.optionalKey(WorkerModel),
   note: Schema.optionalKey(Schema.String),
 });
 export type UnitProgress = typeof UnitProgress.Type;
@@ -82,6 +83,13 @@ export const ApplyState = Schema.Struct({
   dispatch: Schema.optionalKey(StageDispatch),
   verify: Schema.optionalKey(Schema.Array(Schema.String)),
   verifyTimeout: Schema.optionalKey(Count),
+  auditDispatch: Schema.optionalKey(StageDispatch),
+  final: Schema.optionalKey(Schema.Struct({
+    status: Schema.Literals(['passed', 'failed']),
+    attempts: Count,
+    report: Schema.String,
+    model: Schema.optionalKey(WorkerModel),
+  })),
 });
 export type ApplyState = typeof ApplyState.Type;
 

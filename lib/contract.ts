@@ -192,6 +192,17 @@ export const ImplementReply = Schema.Struct({
 export type ImplementReply = typeof ImplementReply.Type;
 const decodeImplement = Schema.decodeUnknownEffect(ImplementReply);
 
+export const MAX_AUDIT_FINDINGS = 30, MAX_AUDIT_NOTES = 20;
+export const AuditFinding = Schema.Struct({ path: Schema.optionalKey(boundedText(512)), detail: boundedText(2048) });
+export type AuditFinding = typeof AuditFinding.Type;
+export const AuditReply = Schema.Struct({
+  verdict: Schema.Literals(['pass', 'fail']),
+  findings: Schema.Array(AuditFinding).check(Schema.isMaxLength(MAX_AUDIT_FINDINGS)),
+  notes: Schema.Array(boundedText(2048)).check(Schema.isMaxLength(MAX_AUDIT_NOTES)),
+}).check(Schema.makeFilter(reply => (reply.verdict === 'fail') === (reply.findings.length > 0) || 'expected findings exactly when the verdict is fail'));
+export type AuditReply = typeof AuditReply.Type;
+const decodeAudit = Schema.decodeUnknownEffect(AuditReply);
+
 export const DesignReply = Schema.Struct({ design: Text, plan: Plan });
 export const LegacyDesignReply = Schema.Struct({ design: Text, plan: LegacyPlan });
 export type DesignReply = typeof DesignReply.Type | typeof LegacyDesignReply.Type;
@@ -274,6 +285,14 @@ export const parseImplementReplyEffect = Effect.fn('parseImplementReply')(functi
   const decoded = yield* decodeJson(withoutOuterFence(text)).pipe(Effect.mapError(() => InvalidWorkerResult.because('malformed JSON')));
   if (isBlockedReply(decoded)) return { blocked: decoded.blocked };
   return yield* asWorkerResult(decodeImplement(decoded));
+});
+
+export const parseAuditReplyEffect = Effect.fn('parseAuditReply')(function* (text: unknown): Effect.fn.Return<AuditReply, InvalidWorkerResult> {
+  if (!Predicate.isString(text) || Buffer.byteLength(text) > MAX_REPLY_BYTES) {
+    return yield* InvalidWorkerResult.because('missing or oversized response');
+  }
+  const decoded = yield* decodeJson(withoutOuterFence(text)).pipe(Effect.mapError(() => InvalidWorkerResult.because('malformed JSON')));
+  return yield* asWorkerResult(decodeAudit(decoded));
 });
 
 export function parseReply(text: unknown, stage: WorkerStage, options?: ParseOptions): StageResult['result'] {

@@ -5,12 +5,15 @@ import * as Context from 'effect/Context';
 import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 import * as Schema from 'effect/Schema';
-import { parseImplementReplyEffect, type ImplementReply, type Plan, type PlanUnit } from './contract.ts';
+import { parseAuditReplyEffect, parseImplementReplyEffect, type AuditReply, type ImplementReply, type Invariant, type Plan, type PlanUnit, type Requirement } from './contract.ts';
 import type { StageDispatch, WorkerModel } from './dispatch.ts';
-import { createEditing, withinScope, type Editing } from './editing.ts';
+import { createEditing, createReading, withinScope, type Editing, type Reading } from './editing.ts';
 import { ApplyRefused, InvalidInput, JournalCorrupt, storage, workerCall, type GitFailed, type WorkerFailed, type WorkerTruncated } from './errors.ts';
 import { DEFAULT_VERIFY_TIMEOUT_SECONDS, describeRun, MAX_VERIFY_COMMANDS, passed, runVerify, VerifyCommand, VerifyRun, VerifyTimeout } from './verify.ts';
-import { changedPaths, commit as gitCommit, headCommit, headSubject, repositoryRoot, stage, unstage, type AddedLine } from './git.ts';
+import {
+  changedPaths, commit as gitCommit, headCommit, headSubject, rangeChanges, rangeDiff, rangeMessages, repositoryRoot, stage, stagedDiff, unstage,
+  type AddedLine,
+} from './git.ts';
 import { commit, inTransaction, latestState, recordState, withJournal, type ApplyState, type JournalState, type Source, type UnitProgress } from './journal.ts';
 import {
   activeInput, artifactText, checkRun, ensureDir, json, jsonArtifact, PLAN_CONTRACT, readPlan, RunObserver, runDirectory, staleNote,
@@ -18,8 +21,10 @@ import {
 } from './run.ts';
 
 const MAX_GATE_ATTEMPTS = 2, MAX_WORKER_FAILURES = 2, MAX_FINDINGS = 50, NOTE_LIMIT = 500, LIST_PREVIEW = 20;
-const CHECK_CALL_LIMIT = 8, RUN_FINDING_TAIL = 4000;
-const PROMPT_ARTIFACT = 'apply/implement.md';
+const CHECK_CALL_LIMIT = 8, RUN_FINDING_TAIL = 4000, AUDIT_OUTPUT_TAIL = 2000;
+const UNIT_DIFF_LIMIT = 192 * 1024, FINAL_DIFF_LIMIT = 384 * 1024;
+const PROMPT_ARTIFACT = 'apply/implement.md', AUDIT_PROMPT_ARTIFACT = 'apply/audit.md';
+const NO_VERIFY_WARNING = { gate: 'run' as const, detail: 'no verify commands were given, so no tests or builds ran' };
 const STUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:TODO|FIXME|HACK|XXX)\b/, 'leftover marker comment'],
   [/not (?:yet )?implemented|NotImplementedError|\bunimplemented!|\btodo!\(/i, 'stub or placeholder'],
@@ -33,7 +38,7 @@ const MANIFESTS = new Set([
 ]);
 
 export const GateFinding = Schema.Struct({
-  gate: Schema.Literals(['scope', 'manifest', 'empty', 'static', 'leakage', 'run']),
+  gate: Schema.Literals(['scope', 'manifest', 'empty', 'static', 'leakage', 'run', 'audit']),
   path: Schema.optionalKey(Schema.String),
   detail: Schema.String,
 });
@@ -83,9 +88,42 @@ export interface UnitRequest {
   readonly checks?: Checks;
   readonly dispatch?: StageDispatch;
 }
+export interface AuditUnit {
+  readonly id: string;
+  readonly summary: string;
+  readonly requires: ReadonlyArray<string>;
+  readonly invariants: ReadonlyArray<string>;
+  readonly scope: ReadonlyArray<string>;
+  readonly checks: ReadonlyArray<string>;
+  readonly outcome?: 'committed' | 'skipped';
+  readonly report: string;
+}
+export interface AuditInput {
+  readonly kind: 'unit' | 'final';
+  readonly brief: Source;
+  readonly design: string;
+  readonly requirements: ReadonlyArray<Requirement>;
+  readonly invariants: ReadonlyArray<Invariant>;
+  readonly units: ReadonlyArray<AuditUnit>;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly diff: string;
+  readonly diffTruncated: boolean;
+  readonly verifyCommands: ReadonlyArray<string>;
+  readonly runs: ReadonlyArray<CheckResult>;
+  readonly warnings: ReadonlyArray<GateFinding>;
+}
+export interface AuditRequest {
+  readonly system: string;
+  readonly input: AuditInput;
+  readonly reading: Reading;
+  readonly dispatch?: StageDispatch;
+}
 export type UnitCallback = (request: UnitRequest & { readonly signal: AbortSignal }) => string | Promise<string>;
+export type AuditCallback = (request: AuditRequest & { readonly signal: AbortSignal }) => string | Promise<string>;
+export interface ApplyCallbacks { readonly implement: UnitCallback; readonly audit: AuditCallback }
 export interface ApplyOptions {
   readonly dispatch?: StageDispatch;
+  readonly auditDispatch?: StageDispatch;
   readonly verify?: ReadonlyArray<string>;
   readonly verifyTimeout?: number;
 }
@@ -93,16 +131,19 @@ export interface ApplyOptions {
 export class UnitWorker extends Context.Service<UnitWorker, {
   readonly describe: (dispatch: StageDispatch | undefined) => Effect.Effect<WorkerModel | undefined>;
   readonly run: (request: UnitRequest) => Effect.Effect<string, WorkerFailed | WorkerTruncated>;
+  readonly audit: (request: AuditRequest) => Effect.Effect<string, WorkerFailed | WorkerTruncated>;
 }>()('pipilot/apply/UnitWorker') {
-  static fromCallback(worker: UnitCallback, describe: (dispatch: StageDispatch | undefined) => WorkerModel | undefined = () => undefined) {
+  static fromCallbacks(callbacks: ApplyCallbacks, describe: (dispatch: StageDispatch | undefined) => WorkerModel | undefined = () => undefined) {
     return UnitWorker.of({
       describe: dispatch => Effect.sync(() => describe(dispatch)),
-      run: request => workerCall(signal => Promise.resolve(worker({ ...request, signal }))),
+      run: request => workerCall(signal => Promise.resolve(callbacks.implement({ ...request, signal }))),
+      audit: request => workerCall(signal => Promise.resolve(callbacks.audit({ ...request, signal }))),
     });
   }
 }
 
 const readImplementPrompt = storage(() => readFileSync(new URL('../prompts/implement.md', import.meta.url), 'utf8'));
+const readAuditPrompt = storage(() => readFileSync(new URL('../prompts/audit.md', import.meta.url), 'utf8'));
 const firstLine = (text: string) => text.split('\n')[0]?.trim() ?? '';
 const preview = (paths: ReadonlyArray<string>) =>
   paths.slice(0, LIST_PREVIEW).join(', ') + (paths.length > LIST_PREVIEW ? `, and ${paths.length - LIST_PREVIEW} more` : '');
@@ -143,16 +184,16 @@ function createChecks(root: string, commands: ReadonlyArray<string>, timeoutSeco
       if (++calls > CHECK_CALL_LIMIT) {
         return Promise.reject(new ApplyRefused({ message: 'run_checks budget exhausted for this attempt; finish and reply' }));
       }
-      const results = Effect.map(runVerify(root, commands, timeoutSeconds), runs => ({
-        runs: runs.map(run => ({
-          command: run.command, passed: passed(run), exitCode: run.exitCode, timedOut: run.timedOut,
-          durationMs: run.durationMs, outputTail: run.outputTail,
-        })),
-      }));
+      const results = Effect.map(runVerify(root, commands, timeoutSeconds), runs => ({ runs: checkResults(runs) }));
       return Effect.runPromise(results, signal ? { signal } : undefined);
     },
   };
 }
+
+const checkResults = (runs: ReadonlyArray<VerifyRun>, tail = Infinity): CheckResult[] => runs.map(run => ({
+  command: run.command, passed: passed(run), exitCode: run.exitCode, timedOut: run.timedOut,
+  durationMs: run.durationMs, outputTail: Number.isFinite(tail) ? run.outputTail.slice(-tail) : run.outputTail,
+}));
 
 const runFindings = (runs: ReadonlyArray<VerifyRun>): GateFinding[] => runs.filter(run => !passed(run)).map(run => ({
   gate: 'run',
@@ -184,13 +225,22 @@ const runGates = Effect.fnUntraced(function* (
     paths: [...staged.paths],
     findings: findings.slice(0, MAX_FINDINGS),
     warnings: [
-      ...(verifying ? [] : [{ gate: 'run' as const, detail: 'no verify commands were given, so no tests or builds ran' }]),
+      ...(verifying ? [] : [NO_VERIFY_WARNING]),
       ...lines.warnings,
     ].slice(0, MAX_FINDINGS),
     runs,
   };
   return report;
 });
+
+const workerFailure = (apply: ApplyState, failure: { readonly _tag: string; readonly message: string }, label: string) => {
+  const truncated = failure._tag === 'WorkerTruncated';
+  const failures = truncated ? apply.failures : apply.failures + 1, exhausted = failures >= MAX_WORKER_FAILURES;
+  const outcome = truncated ? 'No retry was spent; apply again after the change.'
+    : exhausted ? 'Worker failure budget exhausted; apply again to retry.' : 'Apply again to retry.';
+  const status: ApplyState['status'] = exhausted ? 'blocked' : 'running';
+  return { failures, status, note: `${label}: ${failure.message.slice(0, NOTE_LIMIT)}. ${outcome}` };
+};
 
 const asRefusal = (message: string) => Effect.mapError((_: GitFailed) => new ApplyRefused({ message }));
 
@@ -221,11 +271,12 @@ const startApply = Effect.fnUntraced(function* (db: DatabaseSync, root: string, 
     return yield* new ApplyRefused({ message: `Commit or stash these changes before applying: ${preview(dirty)}` });
   }
   const plan = yield* readPlan(contents, `r${state.revision}/plan.json`);
-  const files = yield* saveArtifacts(dir, state.files, [[PROMPT_ARTIFACT, yield* readImplementPrompt]]);
+  const files = yield* saveArtifacts(dir, state.files, [[PROMPT_ARTIFACT, yield* readImplementPrompt], [AUDIT_PROMPT_ARTIFACT, yield* readAuditPrompt]]);
   const apply: ApplyState = {
     revision: state.revision, base, status: 'running', failures: 0, note: 'Apply started',
     units: unitOrder(plan).map(id => ({ id, status: 'pending', attempts: 0 })),
     ...(options.dispatch && { dispatch: options.dispatch }),
+    ...(options.auditDispatch && { auditDispatch: options.auditDispatch }),
     ...(options.verify?.length && { verify: options.verify }),
     ...(options.verifyTimeout !== undefined && { verifyTimeout: options.verifyTimeout }),
   };
@@ -289,12 +340,8 @@ const implementUnit = Effect.fnUntraced(function* (
   });
 
   if (Result.isFailure(reply)) {
-    const truncated = reply.failure._tag === 'WorkerTruncated';
-    const failures = truncated ? apply.failures : apply.failures + 1, exhausted = failures >= MAX_WORKER_FAILURES;
-    const outcome = truncated ? 'No retry was spent; apply again after the change.'
-      : exhausted ? 'Worker failure budget exhausted; apply again to retry this unit.' : 'Apply again to retry.';
-    const note = `${unit.id}: ${reply.failure.message.slice(0, NOTE_LIMIT)}. ${outcome}`;
-    yield* recordState(db, 'unit_error', { ...state, apply: withUnit({ note }, { failures, note, status: exhausted ? 'blocked' : 'running' }) });
+    const failed = workerFailure(apply, reply.failure, unit.id);
+    yield* recordState(db, 'unit_error', { ...state, apply: withUnit({ note: failed.note }, failed) });
     return false;
   }
   const answer = reply.success;
@@ -340,11 +387,199 @@ const implementUnit = Effect.fnUntraced(function* (
     });
     return true;
   }
-  const note = `${unit.id}: gates passed; committing`;
+  const note = `${unit.id}: gates passed; auditing`;
   yield* recordState(db, 'unit_gated', {
-    ...state, files, apply: withUnit({ status: 'committing', attempts, message: answer.commitMessage, note }, { failures: 0, note }),
+    ...state, files, apply: withUnit({ status: 'auditing', attempts, message: answer.commitMessage, note }, { failures: 0, note }),
   });
   return true;
+});
+
+const auditDispatchOf = (state: JournalState, apply: ApplyState) => apply.auditDispatch ?? state.dispatch?.audit;
+
+const auditPrompt = Effect.fnUntraced(function* (dir: string, state: JournalState, contents: Artifacts) {
+  const snapshot = contents[AUDIT_PROMPT_ARTIFACT];
+  if (snapshot !== undefined) return { files: state.files, system: snapshot };
+  const system = yield* readAuditPrompt;
+  return { files: yield* saveArtifacts(dir, state.files, [[AUDIT_PROMPT_ARTIFACT, system]]), system };
+});
+
+const auditUnitView = (unit: PlanUnit, report: string, outcome?: 'committed' | 'skipped'): AuditUnit => ({
+  id: unit.id, summary: unit.summary, requires: unit.requires, invariants: unit.invariants, scope: unit.scope, checks: unit.checks,
+  ...(outcome && { outcome }), report,
+});
+
+const auditReport = (audit: AuditReply, paths: ReadonlyArray<string>, base: Omit<GateReport, 'passed' | 'paths' | 'findings'>): GateReport => ({
+  passed: audit.verdict === 'pass',
+  paths: [...paths],
+  findings: audit.findings.map(finding => ({ gate: 'audit' as const, ...(finding.path !== undefined && { path: finding.path }), detail: finding.detail })),
+  warnings: [...base.warnings, ...audit.notes.map(detail => ({ gate: 'audit' as const, detail }))].slice(0, MAX_FINDINGS),
+  ...(base.runs && { runs: base.runs }),
+});
+
+const auditUnit = Effect.fnUntraced(function* (
+  db: DatabaseSync, root: string, dir: string, state: JournalState, contents: Artifacts, plan: Plan, apply: ApplyState, index: number, unit: PlanUnit,
+) {
+  const progress = apply.units[index]!;
+  const attempts = progress.attempts;
+  const pending = yield* changedPaths(root);
+  const outside = pending.filter(path => !withinScope(path, unit.scope));
+  if (outside.length) {
+    return yield* new ApplyRefused({ message: `Uncommitted changes outside ${unit.id}'s scope: ${preview(outside)}. Commit or stash them, then apply again` });
+  }
+  const worker = yield* UnitWorker;
+  const dispatch = auditDispatchOf(state, apply);
+  const model = yield* worker.describe(dispatch);
+  const withUnit = (update: Partial<UnitProgress>, rest: Partial<ApplyState> = {}): ApplyState => ({
+    ...apply, ...rest,
+    units: apply.units.map((entry, position) => position === index ? { ...entry, ...update, ...(model && { auditModel: model }) } : entry),
+  });
+  if (!pending.length) {
+    const note = `${unit.id}: its changes are no longer in the working tree; implementing again`;
+    yield* recordState(db, 'unit_error', { ...state, apply: withUnit({ status: 'implementing', note }, { note }) });
+    return true;
+  }
+  yield* stage(root, pending);
+  const diff = yield* stagedDiff(root, UNIT_DIFF_LIMIT);
+  const gates = yield* readGateReport(contents, `${unitDir(unit.id)}/gates-${attempts}.json`);
+  const summary = (yield* artifactText(contents, `${unitDir(unit.id)}/report-${attempts}.md`)).trim();
+  const snapshot = yield* activeInput(state, contents);
+  const prompt = yield* auditPrompt(dir, state, contents);
+  const request: AuditRequest = {
+    system: prompt.system,
+    input: {
+      kind: 'unit',
+      brief: snapshot.brief,
+      design: yield* artifactText(contents, `r${apply.revision}/design.md`),
+      requirements: plan.requirements.filter(requirement => unit.requires.includes(requirement.id)),
+      invariants: plan.invariants.filter(invariant => unit.invariants.includes(invariant.id)),
+      units: [auditUnitView(unit, summary)],
+      changedFiles: pending,
+      diff: diff.text,
+      diffTruncated: diff.truncated,
+      verifyCommands: apply.verify ?? [],
+      runs: checkResults(gates.runs ?? [], AUDIT_OUTPUT_TAIL),
+      warnings: gates.warnings,
+    },
+    reading: createReading(root),
+    ...(dispatch && { dispatch }),
+  };
+  const observe = yield* RunObserver;
+  yield* Effect.sync(() => observe(`audit · ${unit.id} · unit ${index + 1} of ${apply.units.length} · attempt ${attempts}`));
+  const reply = yield* Effect.result(Effect.flatMap(worker.audit(request), parseAuditReplyEffect));
+  if (Result.isFailure(reply)) {
+    const failed = workerFailure(apply, reply.failure, `${unit.id} audit`);
+    yield* recordState(db, 'unit_error', { ...state, files: prompt.files, apply: withUnit({ note: failed.note }, failed) });
+    return false;
+  }
+  const auditPath = `${unitDir(unit.id)}/audit-${attempts}.json`;
+  const report = auditReport(reply.success, pending, { warnings: [] });
+  const files = yield* saveArtifacts(dir, prompt.files, [[auditPath, json(report)]]);
+  if (report.passed) {
+    const note = `${unit.id}: audit passed; committing`;
+    yield* recordState(db, 'unit_audited', { ...state, files, apply: withUnit({ status: 'committing', note }, { failures: 0, note }) });
+    return true;
+  }
+  yield* unstage(root);
+  if (attempts >= (progress.limit ?? MAX_GATE_ATTEMPTS)) {
+    const note = `${unit.id}: audit failed after a repair attempt; see ${auditPath}. Its changes are left in the working tree`;
+    yield* recordState(db, 'unit_blocked', {
+      ...state, files, apply: withUnit({ status: 'blocked', findings: auditPath, note }, { status: 'blocked', failures: 0, note }),
+    });
+    return false;
+  }
+  const note = `${unit.id}: audit found ${report.findings.length} problem(s); repairing`;
+  yield* recordState(db, 'unit_audit_failed', {
+    ...state, files, apply: withUnit({ status: 'implementing', findings: auditPath, note }, { failures: 0, note }),
+  });
+  return true;
+});
+
+const finalPass = Effect.fnUntraced(function* (
+  db: DatabaseSync, root: string, dir: string, state: JournalState, contents: Artifacts, plan: Plan, apply: ApplyState,
+) {
+  const dirty = yield* changedPaths(root);
+  if (dirty.length) {
+    return yield* new ApplyRefused({ message: `Commit or stash these changes before the final check: ${preview(dirty)}` });
+  }
+  const attempt = (apply.final?.attempts ?? 0) + 1;
+  const reportPath = `apply/final-${attempt}.json`;
+  const verify = apply.verify ?? [], timeout = apply.verifyTimeout ?? DEFAULT_VERIFY_TIMEOUT_SECONDS;
+  const observe = yield* RunObserver;
+  yield* Effect.sync(() => observe(`final check · ${verify.length} verify command(s)`));
+  const runs = verify.length ? yield* runVerify(root, verify, timeout) : [];
+  const range = yield* rangeChanges(root, apply.base);
+  const lines = lineFindings(range.added, planIds(plan));
+  const messages = yield* rangeMessages(root, apply.base);
+  const findings: GateFinding[] = [
+    ...runFindings(runs),
+    ...lines.findings,
+    ...messages.filter(entry => LEAKAGE.test(entry.message))
+      .map(entry => ({ gate: 'leakage' as const, detail: `the message of commit ${entry.commit.slice(0, 12)} mentions the planning tool` })),
+  ];
+  const warnings = [...(verify.length ? [] : [NO_VERIFY_WARNING]), ...lines.warnings];
+  const prompt = yield* auditPrompt(dir, state, contents);
+  const blocked = (files: Record<string, string>, note: string, model?: WorkerModel) => recordState(db, 'apply_final_failed', {
+    ...state, files,
+    apply: { ...apply, status: 'blocked', failures: 0, note, final: { status: 'failed', attempts: attempt, report: reportPath, ...(model && { model }) } },
+  });
+  if (findings.length) {
+    const report: GateReport = {
+      passed: false, paths: [...range.paths], findings: findings.slice(0, MAX_FINDINGS), warnings: warnings.slice(0, MAX_FINDINGS), runs,
+    };
+    const files = yield* saveArtifacts(dir, prompt.files, [[reportPath, json(report)]]);
+    yield* blocked(files, `Final check failed with ${findings.length} finding(s); see ${reportPath}. Fix and commit, then apply again`);
+    return false;
+  }
+  const worker = yield* UnitWorker;
+  const dispatch = auditDispatchOf(state, apply);
+  const model = yield* worker.describe(dispatch);
+  const diff = yield* rangeDiff(root, apply.base, FINAL_DIFF_LIMIT);
+  const snapshot = yield* activeInput(state, contents);
+  const units = yield* Effect.forEach(apply.units, entry => Effect.gen(function* () {
+    const unit = plan.units.find(candidate => candidate.id === entry.id);
+    if (unit === undefined) return yield* new JournalCorrupt({ message: `Plan has no unit ${entry.id}` });
+    const report = (yield* artifactText(contents, `${unitDir(entry.id)}/report-${entry.attempts}.md`)).trim();
+    return auditUnitView(unit, report, entry.status === 'skipped' ? 'skipped' : 'committed');
+  }));
+  const request: AuditRequest = {
+    system: prompt.system,
+    input: {
+      kind: 'final',
+      brief: snapshot.brief,
+      design: yield* artifactText(contents, `r${apply.revision}/design.md`),
+      requirements: plan.requirements,
+      invariants: plan.invariants,
+      units,
+      changedFiles: range.paths,
+      diff: diff.text,
+      diffTruncated: diff.truncated,
+      verifyCommands: verify,
+      runs: checkResults(runs, AUDIT_OUTPUT_TAIL),
+      warnings,
+    },
+    reading: createReading(root),
+    ...(dispatch && { dispatch }),
+  };
+  yield* Effect.sync(() => observe('final audit · whole change'));
+  const reply = yield* Effect.result(Effect.flatMap(worker.audit(request), parseAuditReplyEffect));
+  if (Result.isFailure(reply)) {
+    const failed = workerFailure(apply, reply.failure, 'final audit');
+    yield* recordState(db, 'apply_error', { ...state, files: prompt.files, apply: { ...apply, ...failed } });
+    return false;
+  }
+  const report = auditReport(reply.success, range.paths, { warnings, runs });
+  const files = yield* saveArtifacts(dir, prompt.files, [[reportPath, json(report)]]);
+  if (!report.passed) {
+    yield* blocked(files, `Final audit found ${report.findings.length} problem(s); see ${reportPath}. Fix and commit, then apply again`, model);
+    return false;
+  }
+  const commits = apply.units.filter(entry => entry.commit !== undefined).length;
+  const note = `Applied ${apply.units.length} unit(s) in ${commits} commit(s); final check passed. Review with git log ${apply.base.slice(0, 12)}..HEAD`;
+  yield* recordState(db, 'apply_finished', {
+    ...state, files,
+    apply: { ...apply, status: 'applied', failures: 0, note, final: { status: 'passed', attempts: attempt, report: reportPath, ...(model && { model }) } },
+  });
+  return false;
 });
 
 const commitUnit = Effect.fnUntraced(function* (db: DatabaseSync, root: string, state: JournalState, apply: ApplyState, index: number, unit: PlanUnit) {
@@ -390,17 +625,16 @@ const step = Effect.fn('applyStep')(function* (db: DatabaseSync, root: string, d
     const index = apply.units.findIndex(entry => !finished(entry));
     const plan = yield* readPlan(contents, `r${apply.revision}/plan.json`);
     if (index < 0) {
-      const commits = apply.units.filter(entry => entry.commit !== undefined).length;
-      const note = `Applied ${apply.units.length} unit(s) in ${commits} commit(s); review with git log ${apply.base.slice(0, 12)}..HEAD`;
-      yield* recordState(db, 'apply_finished', { ...state, apply: { ...apply, status: 'applied', note } });
-      more = false;
+      more = yield* finalPass(db, root, dir, state, contents, plan, apply);
     } else {
       const progress = apply.units[index]!;
       const unit = plan.units.find(entry => entry.id === progress.id);
       if (unit === undefined) return yield* new JournalCorrupt({ message: `Plan has no unit ${progress.id}` });
       more = progress.status === 'committing'
         ? yield* commitUnit(db, root, state, apply, index, unit)
-        : yield* implementUnit(db, root, dir, state, contents, plan, apply, index, unit);
+        : progress.status === 'auditing'
+          ? yield* auditUnit(db, root, dir, state, contents, plan, apply, index, unit)
+          : yield* implementUnit(db, root, dir, state, contents, plan, apply, index, unit);
     }
   }
   yield* commit(db);
@@ -420,6 +654,7 @@ const reopen = Effect.fn('applyReopen')(function* (db: DatabaseSync) {
 
 const settingsChanged = (apply: ApplyState, options: ApplyOptions) =>
   (options.dispatch !== undefined && JSON.stringify(options.dispatch) !== JSON.stringify(apply.dispatch))
+  || (options.auditDispatch !== undefined && JSON.stringify(options.auditDispatch) !== JSON.stringify(apply.auditDispatch))
   || (options.verify !== undefined && JSON.stringify(options.verify) !== JSON.stringify(apply.verify ?? []))
   || (options.verifyTimeout !== undefined && options.verifyTimeout !== (apply.verifyTimeout ?? DEFAULT_VERIFY_TIMEOUT_SECONDS));
 
@@ -453,9 +688,9 @@ export const applyEffect = Effect.fn('apply')(function* (cwd: string, id: string
   return yield* statusEffect(cwd, id);
 });
 
-export function apply(cwd: string, id: string, worker: UnitCallback, options: ApplyOptions & { readonly signal?: AbortSignal } = {}) {
+export function apply(cwd: string, id: string, callbacks: ApplyCallbacks, options: ApplyOptions & { readonly signal?: AbortSignal } = {}) {
   const program = applyEffect(cwd, id, options).pipe(
-    Effect.provideService(UnitWorker, UnitWorker.fromCallback(worker)),
+    Effect.provideService(UnitWorker, UnitWorker.fromCallbacks(callbacks)),
     Effect.provideService(RunObserver, () => {}),
   );
   return Effect.runPromise(program, { signal: options.signal });

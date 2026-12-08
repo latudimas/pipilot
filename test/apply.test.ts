@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as Effect from 'effect/Effect';
-import { apply, type UnitCallback, type UnitRequest } from '../lib/apply.ts';
+import { apply as applyRun, type ApplyOptions, type AuditCallback, type AuditRequest, type UnitCallback, type UnitRequest } from '../lib/apply.ts';
 import type { Plan, WorkerStage } from '../lib/contract.ts';
 import { advance, start, status } from '../lib/run.ts';
 import { runCommand } from '../lib/verify.ts';
@@ -47,6 +47,13 @@ async function readyRun(t: TestContext, setup?: (cwd: string) => void) {
   return { cwd, id };
 }
 
+const audit = (verdict: 'pass' | 'fail', findings: Array<{ path?: string; detail: string }> = [], notes: string[] = []) =>
+  JSON.stringify({ verdict, findings, notes });
+const approve: AuditCallback = () => audit('pass');
+const apply = (cwd: string, id: string, implement: UnitCallback, options: ApplyOptions & { readonly audit?: AuditCallback } = {}) => {
+  const { audit: auditor = approve, ...rest } = options;
+  return applyRun(cwd, id, { implement, audit: auditor }, rest);
+};
 const reply = (summary: string, commitMessage = summary) => JSON.stringify({ outcome: 'changed', summary, commitMessage });
 const happyWorker: UnitCallback = ({ input, editing }) => {
   if (input.unit.id === 'store') {
@@ -265,7 +272,7 @@ test('a commit that landed before the journal recorded it is adopted, not repeat
   const db = new DatabaseSync(join(run.dir, 'journal.sqlite'));
   try {
     const rows = db.prepare('SELECT seq, event FROM events ORDER BY seq').all();
-    const gated = rows.filter(row => row.event === 'unit_gated').at(-1);
+    const gated = rows.filter(row => row.event === 'unit_audited').at(-1);
     assert.ok(gated);
     db.prepare('DELETE FROM events WHERE seq > ?').run(Number(gated.seq));
   } finally { db.close(); }
@@ -436,4 +443,122 @@ test('verify settings are fixed when apply starts and are validated', async t =>
   }, { verify: ['node check.mjs'] });
   assert.equal(run.apply?.status, 'applied', run.apply?.note);
   assert.deepEqual(run.apply?.verify, ['node check.mjs']);
+});
+
+test('each unit is audited before its commit, then the whole change gets a final audit', async t => {
+  const { cwd, id } = await readyRun(t);
+  const audits: AuditRequest[] = [];
+  const run = await apply(cwd, id, happyWorker, {
+    audit: request => {
+      audits.push(request);
+      assert.equal('writeFile' in request.reading, false);
+      assert.match(request.reading.readFile('README.md').text, /Drafts/);
+      return audit('pass', [], [`looked at ${request.input.kind}`]);
+    },
+  });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.deepEqual(audits.map(request => [request.input.kind, request.input.units.map(unit => unit.id).join()]), [['unit', 'store'], ['unit', 'cli'], ['final', 'store,cli']]);
+  const [store, , final] = audits.map(request => request.input);
+  assert.deepEqual(store?.requirements, [{ id: 'R1', text: 'Save drafts' }]);
+  assert.deepEqual(store?.invariants, [{ id: 'INV1', text: 'A saved draft is never lost' }]);
+  assert.deepEqual(store?.changedFiles, ['src/store.ts', 'test/store.test.ts']);
+  assert.match(store?.diff ?? '', /\+export const save/);
+  assert.equal(store?.units[0]?.report, 'Persist drafts in memory');
+  assert.deepEqual(store?.warnings.map(warning => warning.gate), ['run', 'leakage']);
+  assert.match(store?.warnings[1]?.detail ?? '', /plan ID store/);
+  assert.equal(final?.requirements.length, 2);
+  assert.deepEqual(final?.units.map(unit => unit.outcome), ['committed', 'committed']);
+  assert.match(final?.diff ?? '', /src\/cli\.ts[\s\S]*src\/store\.ts|src\/store\.ts[\s\S]*src\/cli\.ts/);
+  assert.doesNotMatch(final?.diff ?? '', /\.pipilot/);
+  assert.equal(final?.diffTruncated, false);
+  assert.ok(existsSync(join(run.dir, 'apply/store/audit-1.json')));
+  const finalReport = JSON.parse(readFileSync(join(run.dir, 'apply/final-1.json'), 'utf8'));
+  assert.equal(finalReport.passed, true);
+  assert.ok(finalReport.warnings.some((warning: { detail: string }) => warning.detail === 'looked at final'));
+  assert.equal(run.apply?.final?.status, 'passed');
+  assert.match(run.apply?.note ?? '', /final check passed/);
+});
+
+test('audit findings go back to the implementer once, and a second failed audit blocks the unit', async t => {
+  const { cwd, id } = await readyRun(t);
+  const findings: UnitRequest['input'][] = [];
+  const blocked = await apply(cwd, id, request => {
+    if (request.input.unit.id === 'store') findings.push(request.input);
+    return happyWorker(request);
+  }, {
+    audit: ({ input }) => input.kind === 'unit' && input.units[0]?.id === 'store'
+      ? audit('fail', [{ path: 'test/store.test.ts', detail: 'the test never calls save' }])
+      : audit('pass'),
+  });
+  assert.equal(findings.length, 2);
+  assert.deepEqual(findings[1]?.findings, [{ gate: 'audit', path: 'test/store.test.ts', detail: 'the test never calls save' }]);
+  assert.equal(blocked.apply?.status, 'blocked');
+  assert.match(blocked.apply?.note ?? '', /store: audit failed after a repair attempt; see apply\/store\/audit-2\.json/);
+  assert.equal(subjects(cwd)[0], 'Add brief');
+  assert.equal(git(cwd, 'diff', '--cached', '--name-only'), '');
+  assert.ok(existsSync(join(cwd, 'test/store.test.ts')));
+  const run = await apply(cwd, id, happyWorker);
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+});
+
+test('an audit that fails to answer is retried without implementing the unit again', async t => {
+  const { cwd, id } = await readyRun(t);
+  let implemented = 0;
+  const counting: UnitCallback = request => { implemented++; return happyWorker(request); };
+  const first = await apply(cwd, id, counting, { audit: () => { throw new Error('audit provider down'); } });
+  assert.equal(first.apply?.units[0]?.status, 'auditing');
+  assert.match(first.apply?.note ?? '', /store audit: audit provider down/);
+  const invalid = await apply(cwd, id, counting, { audit: () => JSON.stringify({ verdict: 'fail', findings: [], notes: [] }) });
+  assert.equal(invalid.apply?.status, 'blocked');
+  assert.match(invalid.apply?.note ?? '', /Worker failure budget exhausted/);
+  const run = await apply(cwd, id, counting);
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.equal(implemented, 2);
+});
+
+test('a failed final check blocks, and apply reruns only the final check after you commit a fix', async t => {
+  const { cwd, id } = await readyRun(t);
+  const log = join(cwd, '..', `${id}-verify.log`);
+  t.after(() => rmSync(log, { force: true }));
+  const verify = [`node -e "require('fs').appendFileSync(process.argv[1], 'x')" ${log}`];
+  let finals = 0;
+  const finalAudit = (verdict: 'pass' | 'fail'): AuditCallback => ({ input }) => {
+    if (input.kind !== 'final') return audit('pass');
+    finals++;
+    return verdict === 'pass' ? audit('pass') : audit('fail', [{ detail: 'printing ignores saved drafts' }]);
+  };
+  const blocked = await apply(cwd, id, happyWorker, { verify, audit: finalAudit('fail') });
+  assert.equal(blocked.apply?.status, 'blocked');
+  assert.equal(blocked.apply?.final?.status, 'failed');
+  assert.match(blocked.apply?.note ?? '', /Final audit found 1 problem\(s\); see apply\/final-1\.json\. Fix and commit/);
+  assert.equal(readFileSync(log, 'utf8'), 'xxx');
+
+  writeFileSync(join(cwd, 'src', 'cli.ts'), 'console.log("draft");\n');
+  await assert.rejects(apply(cwd, id, () => assert.fail('units are done')), /before the final check: src\/cli\.ts/);
+  writeFileSync(join(cwd, 'src', 'cli.ts'), '// TODO: read the store\nconsole.log("draft");\n');
+  git(cwd, 'commit', '-q', '-am', 'Print the draft');
+  const flagged = await apply(cwd, id, () => assert.fail('units are done'), { audit: finalAudit('pass') });
+  assert.equal(flagged.apply?.status, 'blocked');
+  assert.equal(finals, 1);
+  const report = JSON.parse(readFileSync(join(flagged.dir, 'apply/final-2.json'), 'utf8'));
+  assert.deepEqual(report.findings.map((finding: { gate: string; path?: string }) => [finding.gate, finding.path]), [['static', 'src/cli.ts']]);
+
+  writeFileSync(join(cwd, 'src', 'cli.ts'), 'import { save } from "./store.ts";\nconsole.log(save("draft"));\n');
+  git(cwd, 'commit', '-q', '-am', 'Read the draft from the store');
+  const run = await apply(cwd, id, () => assert.fail('units are done'), { audit: finalAudit('pass') });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.equal(run.apply?.final?.attempts, 3);
+  assert.equal(finals, 2);
+  assert.equal(readFileSync(log, 'utf8'), 'xxxxx');
+});
+
+test('the final check fails when a commit message in the range names the planning tool', async t => {
+  const { cwd, id } = await readyRun(t);
+  const blocked = await apply(cwd, id, happyWorker, { audit: ({ input }) => input.kind === 'final' ? audit('fail', [{ detail: 'missing reload' }]) : audit('pass') });
+  assert.equal(blocked.apply?.status, 'blocked');
+  writeFileSync(join(cwd, 'src', 'cli.ts'), 'console.log("ok");\n');
+  git(cwd, 'commit', '-q', '-am', 'Fix what PiPilot flagged');
+  const run = await apply(cwd, id, () => assert.fail('units are done'), { audit: () => assert.fail('code findings skip the audit') });
+  assert.equal(run.apply?.status, 'blocked');
+  assert.match(run.apply?.note ?? '', /Final check failed with 1 finding/);
 });

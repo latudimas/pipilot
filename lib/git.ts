@@ -67,6 +67,41 @@ export const stage = Effect.fnUntraced(function* (root: string, paths: ReadonlyA
 
 export const unstage = (root: string) => Effect.asVoid(git(root, ['reset', '-q']));
 
+const DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-renames'];
+
+export interface BoundedDiff { readonly text: string; readonly truncated: boolean; readonly bytes: number }
+const bounded = (text: string, limit: number): BoundedDiff => {
+  const bytes = Buffer.byteLength(text);
+  if (bytes <= limit) return { text, truncated: false, bytes };
+  return { text: Buffer.from(text).subarray(0, limit).toString('utf8').replace(/\uFFFD$/, ''), truncated: true, bytes };
+};
+
+export const stagedDiff = Effect.fnUntraced(function* (root: string, limit: number) {
+  return bounded(yield* git(root, ['diff', '--cached', ...DIFF_FLAGS]), limit);
+});
+
+export const rangeDiff = Effect.fnUntraced(function* (root: string, base: string, limit: number) {
+  return bounded(yield* git(root, ['diff', ...DIFF_FLAGS, base, 'HEAD', '--', '.', `:(exclude)${RUN_DIRECTORY}`]), limit);
+});
+
+export const rangeChanges = Effect.fnUntraced(function* (root: string, base: string) {
+  const pathspec = ['--', '.', `:(exclude)${RUN_DIRECTORY}`];
+  const diff = yield* git(root, ['diff', ...DIFF_FLAGS, '--unified=0', base, 'HEAD', ...pathspec]);
+  const paths = (yield* git(root, ['diff', '--name-only', '-z', '--no-renames', base, 'HEAD', ...pathspec])).split('\0').filter(Boolean);
+  const changes: StagedChanges = { paths, added: parseAdded(diff) };
+  return changes;
+});
+
+export const rangeMessages = Effect.fnUntraced(function* (root: string, base: string) {
+  const output = yield* git(root, ['log', '--format=%H%x00%B%x00', `${base}..HEAD`]);
+  const parts = output.split('\0');
+  const messages: Array<{ readonly commit: string; readonly message: string }> = [];
+  for (let index = 0; index + 1 < parts.length; index += 2) {
+    messages.push({ commit: (parts[index] ?? '').trim(), message: (parts[index + 1] ?? '').trim() });
+  }
+  return messages;
+});
+
 export const commit = Effect.fnUntraced(function* (root: string, message: string) {
   yield* git(root, ['commit', '-q', '-F', '-'], message);
   return yield* headCommit(root);

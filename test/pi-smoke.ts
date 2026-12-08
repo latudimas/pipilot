@@ -167,6 +167,9 @@ async function smokeApply() {
     tool('write_file',{path:'src/drafts.ts',content:'export const drafts: string[] = [];\n'}),
     tool('run_checks',{}),
     {outcome:'changed',summary:'Added an in-memory draft list.',commitMessage:'Keep drafts in memory'},
+    tool('read_file',{path:'src/drafts.ts'}),
+    {verdict:'pass',findings:[],notes:['No reload test yet.']},
+    {verdict:'pass',findings:[],notes:[]},
   ];
   const server = createServer(async (req,res) => {
     req.setEncoding('utf8');
@@ -217,11 +220,17 @@ async function smokeApply() {
     assert.match(JSON.stringify(requests[4].messages),/drafts module missing/);
     assert.match(JSON.stringify(requests[6].messages),/drafts ok/);
     assert.equal(status(repo,id).apply?.verify?.[0],'node check.mjs');
+    assert.match(JSON.stringify(requests[7].messages[0].content),/You audit code changes/);
+    assert.deepEqual((requests[7].tools??[]).map(t=>t.function.name).sort(),['list_dir','read_file','search_text']);
+    assert.match(JSON.stringify(requests[7].messages),/"kind\\":\\"unit/);
+    assert.match(JSON.stringify(requests[8].messages),/export const drafts/);
+    assert.match(JSON.stringify(requests[9].messages),/"kind\\":\\"final/);
+    assert.equal(run.apply?.final?.status,'passed');
     assert.equal(git('log','-1','--format=%s'),'Keep drafts in memory');
     assert.equal(readFileSync(join(repo,'src/drafts.ts'),'utf8'),'export const drafts: string[] = [];\n');
     assert.equal(git('status','--porcelain','--','src'),'');
-    assert.ok(output.some(line=>line.includes('Apply: applied · 1 of 1 units done · verify: node check.mjs')));
-    console.log('PASS: installed Pi → reviewed plan → applied, verified and committed one unit');
+    assert.ok(output.some(line=>line.includes('Apply: applied · 1 of 1 units done · final check passed · verify: node check.mjs')));
+    console.log('PASS: installed Pi → reviewed plan → applied, verified, audited and committed one unit');
   } catch(e) { console.error(stderr); throw e; }
   finally { pi.stdin.end(); await exit; clearTimeout(timer); server.close(); rmSync(dir,{recursive:true,force:true}); }
 }

@@ -8,6 +8,7 @@
 - Apply writes directly to the checked-out branch, as Meta7 does. Do not add branch checks or worktrees unless asked.
 - Apply workers write only inside their unit's scope through `lib/editing.ts`. Git runs only from the controller (`lib/git.ts`), with fixed arguments and no shell. Gates are code, and a unit is committed only after they pass.
 - The only shell commands are the operator's `--verify` commands (`lib/verify.ts`), frozen when apply starts. Workers may run exactly those through `run_checks`, never other commands. The run gate's own results decide, not the worker's claims.
+- The audit model (`prompts/audit.md`) is read-only. It judges each unit before its commit, and the whole change once all units are committed. A failed final check blocks the apply, and the operator fixes it.
 
 ## Code conventions
 
@@ -47,7 +48,7 @@
 - `lib/apply.ts`: `/pipilot apply` controller, unit order, gates, commits, and the `UnitWorker` service.
 - `lib/editing.ts` and `lib/git.ts`: scoped write tools for apply workers, and the controller's git calls.
 - `lib/verify.ts`: runs the operator's verify commands with a timeout, process-group kill, and bounded output.
-- `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs. `apply` snapshots `implement.md` when it starts.
+- `prompts/`: stage prompts. Existing runs resume with their snapshotted prompt packs. `apply` snapshots `implement.md` and `audit.md` when it starts.
 
 ## Journal invariants
 

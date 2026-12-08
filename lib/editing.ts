@@ -17,6 +17,8 @@ export interface Editing {
   deleteFile(name: string): { path: string; deleted: true };
 }
 
+export type Reading = Pick<Editing, 'readFile' | 'listDir' | 'searchText'>;
+
 const refuse = (message: string) => new InspectionRefused({ message });
 
 export const withinScope = (path: string, scope: ReadonlyArray<string>) =>
@@ -110,4 +112,9 @@ export function createEditing(root: string, scope: ReadonlyArray<string>) {
     deleteFile: name => Effect.runSync(deleteFile(name)),
   };
   return { tools, written };
+}
+
+export function createReading(root: string): Reading {
+  const { readFile, listDir, searchText } = createEditing(root, []).tools;
+  return { readFile, listDir, searchText };
 }

@@ -9,10 +9,10 @@ import type { StageDispatch, ThinkingLevel, WorkerModel } from './dispatch.ts';
 import { workerCall, WorkerFailed, WorkerTruncated } from './errors.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 import { StageWorker, type WorkerInput } from './run.ts';
-import { UnitWorker, type Checks, type UnitInput } from './apply.ts';
-import { EDITING_CALL_LIMIT, type Editing } from './editing.ts';
+import { UnitWorker, type AuditInput, type Checks, type UnitInput } from './apply.ts';
+import { EDITING_CALL_LIMIT, type Editing, type Reading } from './editing.ts';
 
-const STAGE_TIMEOUT_SECONDS = 180, UNIT_TIMEOUT_SECONDS = 1800;
+const STAGE_TIMEOUT_SECONDS = 180, UNIT_TIMEOUT_SECONDS = 1800, AUDIT_TIMEOUT_SECONDS = 900, AUDIT_CALL_LIMIT = 80;
 const path = Type.String({ description: 'Workspace-relative path within the inspection scope' });
 const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {} });
 
@@ -74,6 +74,36 @@ function inspectionTools(inspection: Inspection): SessionTools {
   ];
 }
 
+function readingTools(reading: Reading): SessionTools {
+  const file = Type.String({ description: 'Workspace-relative file path' });
+  return [
+    defineTool({
+      name: 'read_file', label: 'Read file', description: 'Read a regular UTF-8 text file up to 256 KiB anywhere in the workspace, except hidden paths.',
+      parameters: Type.Object({ path: file }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(reading.readFile(args.path));
+      },
+    }),
+    defineTool({
+      name: 'list_dir', label: 'List directory', description: 'List visible files and subdirectories of a workspace directory, one level deep. Use "." for the workspace root.',
+      parameters: Type.Object({ path: file }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(reading.listDir(args.path));
+      },
+    }),
+    defineTool({
+      name: 'search_text', label: 'Search text', description: 'Look for a case-sensitive literal in one text file. Returns bounded excerpts and line numbers.',
+      parameters: Type.Object({ path: file, query: Type.String() }),
+      async execute(_id, args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(reading.searchText(args.path, args.query));
+      },
+    }),
+  ];
+}
+
 function editingTools(editing: Editing, checks: Checks | undefined): SessionTools {
   const file = Type.String({ description: 'Workspace-relative file path' });
   const verify = checks ? [
@@ -89,30 +119,7 @@ function editingTools(editing: Editing, checks: Checks | undefined): SessionTool
   ] : [];
   return [
     ...verify,
-    defineTool({
-      name: 'read_file', label: 'Read file', description: 'Read a regular UTF-8 text file up to 256 KiB anywhere in the workspace, except hidden paths.',
-      parameters: Type.Object({ path: file }),
-      async execute(_id, args, toolSignal) {
-        toolSignal?.throwIfAborted();
-        return output(editing.readFile(args.path));
-      },
-    }),
-    defineTool({
-      name: 'list_dir', label: 'List directory', description: 'List visible files and subdirectories of a workspace directory, one level deep. Use "." for the workspace root.',
-      parameters: Type.Object({ path: file }),
-      async execute(_id, args, toolSignal) {
-        toolSignal?.throwIfAborted();
-        return output(editing.listDir(args.path));
-      },
-    }),
-    defineTool({
-      name: 'search_text', label: 'Search text', description: 'Look for a case-sensitive literal in one text file. Returns bounded excerpts and line numbers.',
-      parameters: Type.Object({ path: file, query: Type.String() }),
-      async execute(_id, args, toolSignal) {
-        toolSignal?.throwIfAborted();
-        return output(editing.searchText(args.path, args.query));
-      },
-    }),
+    ...readingTools(editing),
     defineTool({
       name: 'write_file', label: 'Write file', description: "Create or replace a UTF-8 text file (up to 256 KiB) inside this unit's write scope. Parent directories are created.",
       parameters: Type.Object({ path: file, content: Type.String() }),
@@ -200,6 +207,9 @@ export const implementWithPi = (
 ) =>
   runSession(ctx, model, system, input, editingTools(editing, checks), EDITING_CALL_LIMIT, 'Tool call budget exhausted; split the unit or narrow its scope');
 
+export const auditWithPi = (ctx: ExtensionCommandContext, model: StageModel, system: string, input: AuditInput, reading: Reading) =>
+  runSession(ctx, model, system, input, readingTools(reading), AUDIT_CALL_LIMIT, 'Audit tool call budget exhausted; the change may be too large to audit');
+
 export const completeWithPi = Effect.fn('completeWithPi')(function* (
   ctx: ExtensionCommandContext,
   stageModel: StageModel,
@@ -243,6 +253,13 @@ export const piUnitWorker = (ctx: ExtensionCommandContext) => UnitWorker.of({
     Effect.timeoutOrElse({
       duration: `${UNIT_TIMEOUT_SECONDS} seconds`,
       orElse: () => Effect.fail(new WorkerFailed({ message: `Implementation timed out after ${UNIT_TIMEOUT_SECONDS} seconds` })),
+    }),
+  ),
+  audit: ({ system, input, reading, dispatch }) => requireStageModel(ctx, dispatch).pipe(
+    Effect.flatMap(model => auditWithPi(ctx, model, system, input, reading)),
+    Effect.timeoutOrElse({
+      duration: `${AUDIT_TIMEOUT_SECONDS} seconds`,
+      orElse: () => Effect.fail(new WorkerFailed({ message: `Audit timed out after ${AUDIT_TIMEOUT_SECONDS} seconds` })),
     }),
   ),
 });
