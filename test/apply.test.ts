@@ -5,9 +5,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import * as Effect from 'effect/Effect';
 import { apply, type UnitCallback, type UnitRequest } from '../lib/apply.ts';
 import type { Plan, WorkerStage } from '../lib/contract.ts';
 import { advance, start, status } from '../lib/run.ts';
+import { runCommand } from '../lib/verify.ts';
 
 const plan: Plan = {
   requirements: [{ id: 'R1', text: 'Save drafts' }, { id: 'R2', text: 'Print drafts' }],
@@ -211,7 +213,8 @@ test('commit messages that name the tool or a plan ID fail, while plan IDs in co
   assert.equal(run.apply?.status, 'applied', run.apply?.note);
   const report = JSON.parse(readFileSync(join(run.dir, 'apply/store/gates-2.json'), 'utf8'));
   assert.equal(report.passed, true);
-  assert.match(report.warnings[0].detail, /plan ID INV1/);
+  assert.ok(report.warnings.some((warning: { detail: string }) => /plan ID INV1/.test(warning.detail)), JSON.stringify(report.warnings));
+  assert.ok(report.warnings.some((warning: { gate: string }) => warning.gate === 'run'));
 });
 
 test('a unit that needs no change is skipped without a commit', async t => {
@@ -281,4 +284,156 @@ test('an invalid reply spends a worker retry and a long commit subject is reject
   const exhausted = await apply(cwd, id, () => 'not json');
   assert.equal(exhausted.apply?.status, 'blocked');
   assert.match(exhausted.apply?.note ?? '', /Worker failure budget exhausted/);
+});
+
+const checkScript = [
+  "import { existsSync, readFileSync } from 'node:fs';",
+  "const text = existsSync('src/store.ts') ? readFileSync('src/store.ts', 'utf8') : '';",
+  "if (text.includes('broken')) { console.log('noise\\n'.repeat(5000)); console.error('expected a saved draft, got nothing'); process.exit(3); }",
+  "console.log('all checks passed');",
+].join('\n');
+const withCheck = (cwd: string) => writeFileSync(join(cwd, 'check.mjs'), checkScript + '\n');
+const gateReport = (dir: string, unit: string, attempt: number) => JSON.parse(readFileSync(join(dir, `apply/${unit}/gates-${attempt}.json`), 'utf8'));
+
+test('verify commands run after each unit, and their results are recorded with the gates', async t => {
+  const { cwd, id } = await readyRun(t, withCheck);
+  const seen: UnitRequest[] = [];
+  const run = await apply(cwd, id, request => { seen.push(request); return happyWorker(request); }, { verify: ['node check.mjs'], verifyTimeout: 60 });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.deepEqual(run.apply?.verify, ['node check.mjs']);
+  assert.equal(run.apply?.verifyTimeout, 60);
+  assert.deepEqual(seen[0]?.input.verifyCommands, ['node check.mjs']);
+  assert.deepEqual(seen[0]?.checks?.commands, ['node check.mjs']);
+  const report = gateReport(run.dir, 'store', 1);
+  assert.equal(report.runs.length, 1);
+  assert.equal(report.runs[0].exitCode, 0);
+  assert.match(report.runs[0].outputTail, /all checks passed/);
+  assert.ok(!report.warnings.some((warning: { gate: string }) => warning.gate === 'run'));
+});
+
+test('a failing verify command sends its output back for one repair, then the fix is committed', async t => {
+  const { cwd, id } = await readyRun(t, withCheck);
+  const attempts: UnitRequest['input'][] = [];
+  const run = await apply(cwd, id, request => {
+    if (request.input.unit.id !== 'store') return happyWorker(request);
+    attempts.push(request.input);
+    const source = attempts.length === 1 ? 'export const broken = true;\n' : 'export const save = (text: string) => text;\n';
+    request.editing.writeFile('src/store.ts', source);
+    return reply('Persist drafts', 'Persist drafts');
+  }, { verify: ['node check.mjs'] });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.equal(attempts.length, 2);
+  const finding = attempts[1]?.findings?.find(entry => entry.gate === 'run');
+  assert.match(finding?.detail ?? '', /^exit 3: node check\.mjs/);
+  assert.match(finding?.detail ?? '', /expected a saved draft, got nothing/);
+  assert.ok((finding?.detail.length ?? 0) < 4200);
+  const failed = gateReport(run.dir, 'store', 1);
+  assert.equal(failed.passed, false);
+  assert.equal(failed.runs[0].exitCode, 3);
+  assert.ok(failed.runs[0].outputBytes > 20000);
+  assert.match(failed.runs[0].outputDigest, /^[0-9a-f]{64}$/);
+  assert.equal(git(cwd, 'show', 'HEAD~1:src/store.ts'), 'export const save = (text: string) => text;');
+});
+
+test('verify commands stop at the first failure', async t => {
+  const { cwd, id } = await readyRun(t, withCheck);
+  const run = await apply(cwd, id, ({ editing }) => {
+    editing.writeFile('src/store.ts', 'export const broken = true;\n');
+    return reply('Persist drafts', 'Persist drafts');
+  }, { verify: ['node check.mjs', 'node -e "process.exit(0)"'] });
+  assert.equal(run.apply?.status, 'blocked');
+  assert.equal(gateReport(run.dir, 'store', 2).runs.length, 1);
+  assert.equal(subjects(cwd)[0], 'Add brief');
+});
+
+test('the worker can run the verify commands itself, within a budget', async t => {
+  const { cwd, id } = await readyRun(t, withCheck);
+  let attempts = 0;
+  const run = await apply(cwd, id, async request => {
+    if (request.input.unit.id !== 'store') return happyWorker(request);
+    attempts++;
+    assert.ok(request.checks);
+    request.editing.writeFile('src/store.ts', 'export const broken = true;\n');
+    const failing = await request.checks.run();
+    assert.deepEqual(failing.runs.map(entry => [entry.passed, entry.exitCode]), [[false, 3]]);
+    assert.match(failing.runs[0]?.outputTail ?? '', /expected a saved draft/);
+    request.editing.writeFile('src/store.ts', 'export const save = (text: string) => text;\n');
+    const fixed = await request.checks.run();
+    assert.equal(fixed.runs[0]?.passed, true);
+    for (let call = 3; call <= 8; call++) await request.checks.run();
+    await assert.rejects(request.checks.run(), /run_checks budget exhausted/);
+    return reply('Persist drafts', 'Persist drafts');
+  }, { verify: ['node check.mjs'] });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.equal(attempts, 1);
+});
+
+test('without verify commands the worker gets no checks and the gates warn that nothing ran', async t => {
+  const { cwd, id } = await readyRun(t);
+  const run = await apply(cwd, id, request => {
+    assert.equal(request.checks, undefined);
+    assert.equal(request.input.verifyCommands, undefined);
+    return happyWorker(request);
+  });
+  assert.equal(run.apply?.status, 'applied');
+  const report = gateReport(run.dir, 'store', 1);
+  assert.deepEqual(report.runs, []);
+  assert.match(report.warnings[0].detail, /no verify commands were given/);
+});
+
+test('a verify command that runs too long is stopped, with its child processes, and fails the gate', async t => {
+  const { cwd, id } = await readyRun(t);
+  const begun = Date.now();
+  const run = await apply(cwd, id, ({ editing }) => {
+    editing.writeFile('src/store.ts', 'export const save = (text: string) => text;\n');
+    return reply('Persist drafts', 'Persist drafts');
+  }, { verify: ['node -e "setInterval(() => {}, 1000)" & node -e "setInterval(() => {}, 1000)"'], verifyTimeout: 1 });
+  assert.ok(Date.now() - begun < 20000);
+  assert.equal(run.apply?.status, 'blocked');
+  const report = gateReport(run.dir, 'store', 2);
+  assert.equal(report.runs[0].timedOut, true);
+  assert.match(report.findings[0].detail, /^timed out: /);
+});
+
+test('the command runner reports exit codes, output, and a missing program', async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pipilot-verify-')));
+  try {
+    const ok = await Effect.runPromise(runCommand(cwd, 'node -e "console.log(process.env.CI)"', 30));
+    assert.deepEqual([ok.exitCode, ok.timedOut, ok.outputTail.trim()], [0, false, '1']);
+    const missing = await Effect.runPromise(runCommand(cwd, 'definitely-not-a-real-program-xyz', 30));
+    assert.notEqual(missing.exitCode, 0);
+    assert.match(missing.outputTail, /not found/);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('files a verify command creates outside the scope block the unit and point at .gitignore', async t => {
+  const { cwd, id } = await readyRun(t);
+  const run = await apply(cwd, id, ({ editing }) => {
+    editing.writeFile('src/store.ts', 'export const save = (text: string) => text;\n');
+    return reply('Persist drafts', 'Persist drafts');
+  }, { verify: ['node -e "require(\'fs\').writeFileSync(\'coverage.txt\', \'x\')"'] });
+  assert.equal(run.apply?.status, 'blocked');
+  assert.match(run.apply?.note ?? '', /coverage\.txt.*ignore them in \.gitignore/);
+});
+
+test('verify settings are fixed when apply starts and are validated', async t => {
+  const { cwd, id } = await readyRun(t, withCheck);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['a\nb'] }), /--verify commands/);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: Array.from({ length: 9 }, () => 'true') }), /at most 8/);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verifyTimeout: 30 }), /needs at least one --verify/);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['true'], verifyTimeout: 0 }), /from 1 to 3600/);
+  assert.equal(status(cwd, id).apply, undefined);
+  const blocked = await apply(cwd, id, ({ editing }) => {
+    editing.writeFile('src/store.ts', 'export const broken = true;\n');
+    return reply('Persist drafts', 'Persist drafts');
+  }, { verify: ['node check.mjs'] });
+  assert.equal(blocked.apply?.status, 'blocked');
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['true'] }), /model and verify settings are fixed/);
+  await assert.rejects(apply(cwd, id, () => assert.fail(), { verify: ['node check.mjs'], verifyTimeout: 5 }), /settings are fixed/);
+  const run = await apply(cwd, id, request => {
+    if (request.input.unit.id === 'store') request.editing.writeFile('src/store.ts', 'export const save = (text: string) => text;\n');
+    return request.input.unit.id === 'store' ? reply('Persist drafts', 'Persist drafts') : happyWorker(request);
+  }, { verify: ['node check.mjs'] });
+  assert.equal(run.apply?.status, 'applied', run.apply?.note);
+  assert.deepEqual(run.apply?.verify, ['node check.mjs']);
 });

@@ -80,6 +80,8 @@ export const ApplyState = Schema.Struct({
   units: Schema.Array(UnitProgress),
   note: Schema.String,
   dispatch: Schema.optionalKey(StageDispatch),
+  verify: Schema.optionalKey(Schema.Array(Schema.String)),
+  verifyTimeout: Schema.optionalKey(Count),
 });
 export type ApplyState = typeof ApplyState.Type;
 

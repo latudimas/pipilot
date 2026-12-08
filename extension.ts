@@ -5,7 +5,7 @@ import { checkDispatch, describeModel, resolveDispatch, type DispatchSetting, ty
 import { InvalidInput, messageOf } from './lib/errors.ts';
 import { isWorkerStage } from './lib/contract.ts';
 import { advanceEffect, listEffect, RunObserver, StageWorker, startEffect, statusEffect, type RunListing, type RunStatus } from './lib/run.ts';
-import { applyEffect, UnitWorker } from './lib/apply.ts';
+import { applyEffect, UnitWorker, type ApplyOptions } from './lib/apply.ts';
 import { piStageWorker, piUnitWorker } from './lib/worker.ts';
 
 const usage = [
@@ -13,9 +13,9 @@ const usage = [
   '/pipilot status [<run-id>]',
   '/pipilot list',
   '/pipilot resume <run-id> [new-evidence-file ...]',
-  '/pipilot apply <run-id> [--model implement=<provider>/<model-id>[:<thinking>]] [--thinking implement=<level>]',
+  '/pipilot apply <run-id> [--verify "<command>" ...] [--verify-timeout <seconds>] [--model implement=<provider>/<model-id>[:<thinking>]] [--thinking implement=<level>]',
   'Stages: intake, explore, cross-check, synthesize, review, implement. Unset stages use the current /model and thinking level.',
-  'apply writes and commits each unit of a ready run on the current branch, starting from a clean working tree.',
+  'apply writes and commits each unit of a ready run on the current branch, starting from a clean working tree. Each --verify command must pass before a unit is committed; the settings are fixed when apply first starts.',
 ].join('\n');
 const isVerb = Schema.is(Schema.Literals(['start', 'status', 'resume']));
 const NOTE_PREVIEW = 80;
@@ -29,12 +29,12 @@ const parseArguments = Effect.fnUntraced(function* (line: string) {
     else if (/\s/.test(ch)) { if (started) tokens.push(token); token = ''; started = false; }
     else { token += ch; started = true; }
   }
-  if (quote) return yield* new InvalidInput({ message: 'Unclosed quote in path' });
+  if (quote) return yield* new InvalidInput({ message: 'Unclosed quote' });
   if (started) tokens.push(token);
   return tokens;
 });
 
-const startOptions = Effect.fnUntraced(function* (args: Array<string>, allowInspect = true) {
+const startOptions = Effect.fnUntraced(function* (args: Array<string>) {
   let inspectPath: string | undefined;
   const settings: Array<DispatchSetting> = [];
   for (let flag = args[0]; flag === '--inspect' || flag === '--model' || flag === '--thinking'; flag = args[0]) {
@@ -42,7 +42,6 @@ const startOptions = Effect.fnUntraced(function* (args: Array<string>, allowInsp
     if (value === undefined) return yield* new InvalidInput({ message: `${flag} needs a value\n${usage}` });
     args.splice(0, 2);
     if (flag === '--inspect') {
-      if (!allowInspect) return yield* new InvalidInput({ message: `--inspect applies only to start\n${usage}` });
       if (inspectPath !== undefined) return yield* new InvalidInput({ message: 'Duplicate --inspect' });
       inspectPath = value;
     } else {
@@ -88,17 +87,37 @@ const applySummary = (run: RunStatus) => {
   if (!progress) return '';
   const done = progress.units.filter(unit => unit.status === 'committed' || unit.status === 'skipped').length;
   const retry = progress.status === 'applied' ? '' : `\nContinue with /pipilot apply ${run.id}`;
-  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done · ${progress.note}${retry}`;
+  const checks = progress.verify?.length ? `verify: ${progress.verify.join(' ; ')}` : 'no verify commands, so no tests ran';
+  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done · ${checks} · ${progress.note}${retry}`;
 };
 
 const applyOptions = Effect.fnUntraced(function* (args: Array<string>, ctx: ExtensionCommandContext) {
-  const { settings } = yield* startOptions(args, false);
+  const settings: Array<DispatchSetting> = [];
+  const verify: Array<string> = [];
+  let verifyTimeout: number | undefined;
+  for (let index = 0; index < args.length;) {
+    const flag = args[index];
+    if (flag !== '--model' && flag !== '--thinking' && flag !== '--verify' && flag !== '--verify-timeout') { index++; continue; }
+    const value = args[index + 1];
+    if (value === undefined) return yield* new InvalidInput({ message: `${flag} needs a value\n${usage}` });
+    args.splice(index, 2);
+    if (flag === '--verify') verify.push(value);
+    else if (flag === '--verify-timeout') {
+      if (verifyTimeout !== undefined) return yield* new InvalidInput({ message: 'Duplicate --verify-timeout' });
+      if (!/^\d+$/.test(value)) return yield* new InvalidInput({ message: 'Expected --verify-timeout in whole seconds from 1 to 3600' });
+      verifyTimeout = Number(value);
+    } else settings.push({ flag, value });
+  }
   const dispatch = yield* resolveDispatch(settings, modelCatalog(ctx));
-  const stages = Object.keys(dispatch ?? {});
-  if (stages.some(stage => stage !== 'implement')) {
+  if (Object.keys(dispatch ?? {}).some(stage => stage !== 'implement')) {
     return yield* new InvalidInput({ message: `apply takes --model and --thinking only for implement\n${usage}` });
   }
-  return dispatch?.implement;
+  const options: ApplyOptions = {
+    ...(dispatch?.implement && { dispatch: dispatch.implement }),
+    ...(verify.length && { verify }),
+    ...(verifyTimeout !== undefined && { verifyTimeout }),
+  };
+  return options;
 });
 
 const nextStep = (run: RunStatus) => {
@@ -117,14 +136,14 @@ const command = Effect.fn('pipilot')(function* (pi: ExtensionAPI, line: string, 
     return yield* report(listing(yield* listEffect(ctx.cwd)));
   }
   if (verb === 'apply') {
-    const dispatch = yield* applyOptions(args, ctx);
+    const options = yield* applyOptions(args, ctx);
     const [id, ...extra] = args;
     if (!id || extra.length) return yield* new InvalidInput({ message: usage });
-    if (!ctx.model && !dispatch?.model) return yield* new InvalidInput({ message: 'Select a model with /model first' });
+    if (!ctx.model && !options.dispatch?.model) return yield* new InvalidInput({ message: 'Select a model with /model first' });
     const current = yield* statusEffect(ctx.cwd, id);
     yield* checkDispatch({ implement: current.apply?.dispatch ?? current.dispatch?.implement }, modelCatalog(ctx));
     yield* report(`Applying PiPilot run ${id}…`);
-    const run = yield* applyEffect(ctx.cwd, id, dispatch ? { dispatch } : {}).pipe(
+    const run = yield* applyEffect(ctx.cwd, id, options).pipe(
       Effect.provideService(UnitWorker, piUnitWorker(ctx)),
       Effect.provideService(RunObserver, message => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`)),
     );

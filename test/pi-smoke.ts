@@ -155,6 +155,7 @@ async function smokeApply() {
   const git = (...args: string[]) => execFileSync('git',args,{cwd:repo,encoding:'utf8'}).trim();
   git('init','-q','-b','main'); git('config','user.name','Smoke'); git('config','user.email','smoke@example.com'); git('config','commit.gpgsign','false');
   writeFileSync(join(repo,'my brief.md'),'Keep drafts.');
+  writeFileSync(join(repo,'check.mjs'),"import { existsSync } from 'node:fs';\nif (!existsSync('src/drafts.ts')) { console.error('drafts module missing'); process.exit(1); }\nconsole.log('drafts ok');\n");
   git('add','-A'); git('commit','-q','-m','Add brief');
   const unitPlan = {requirements:plan.requirements,invariants:[],units:[{id:'save',summary:'Store drafts',requires:['R1'],invariants:[],scope:['src/drafts.ts'],dependsOn:[],checks:['Draft survives reload']}]};
   const requests: FixtureRequest[] = [];
@@ -162,7 +163,9 @@ async function smokeApply() {
     {requirements:plan.requirements,questions:[]},
     {design:'Persist drafts in src/drafts.ts.',plan:unitPlan},
     {verdict:'approve',report:'R1 has a reload check.'},
+    tool('run_checks',{}),
     tool('write_file',{path:'src/drafts.ts',content:'export const drafts: string[] = [];\n'}),
+    tool('run_checks',{}),
     {outcome:'changed',summary:'Added an in-memory draft list.',commitMessage:'Keep drafts in memory'},
   ];
   const server = createServer(async (req,res) => {
@@ -205,17 +208,20 @@ async function smokeApply() {
     const [id]=readdirSync(join(repo,'.pipilot/runs'));
     assert.equal(status(repo,id).stage,'ready');
     assert.ok(output.some(line=>line.includes(`Apply it with /pipilot apply ${id}`)));
-    await prompt('apply',`/pipilot apply ${id}`);
+    await prompt('apply',`/pipilot apply ${id} --verify "node check.mjs" --verify-timeout 60`);
     const run=status(repo,id);
     assert.equal(run.apply?.status,'applied',run.apply?.note);
     assert.equal(requests.length,replies.length);
     assert.match(JSON.stringify(requests[3].messages[0].content),/implement one work unit/);
-    assert.deepEqual((requests[3].tools??[]).map(t=>t.function.name).sort(),['delete_file','edit_file','list_dir','read_file','search_text','write_file']);
+    assert.deepEqual((requests[3].tools??[]).map(t=>t.function.name).sort(),['delete_file','edit_file','list_dir','read_file','run_checks','search_text','write_file']);
+    assert.match(JSON.stringify(requests[4].messages),/drafts module missing/);
+    assert.match(JSON.stringify(requests[6].messages),/drafts ok/);
+    assert.equal(status(repo,id).apply?.verify?.[0],'node check.mjs');
     assert.equal(git('log','-1','--format=%s'),'Keep drafts in memory');
     assert.equal(readFileSync(join(repo,'src/drafts.ts'),'utf8'),'export const drafts: string[] = [];\n');
     assert.equal(git('status','--porcelain','--','src'),'');
-    assert.ok(output.some(line=>line.includes('Apply: applied · 1 of 1 units done')));
-    console.log('PASS: installed Pi → reviewed plan → applied and committed one unit');
+    assert.ok(output.some(line=>line.includes('Apply: applied · 1 of 1 units done · verify: node check.mjs')));
+    console.log('PASS: installed Pi → reviewed plan → applied, verified and committed one unit');
   } catch(e) { console.error(stderr); throw e; }
   finally { pi.stdin.end(); await exit; clearTimeout(timer); server.close(); rmSync(dir,{recursive:true,force:true}); }
 }

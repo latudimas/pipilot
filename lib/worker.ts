@@ -9,10 +9,10 @@ import type { StageDispatch, ThinkingLevel, WorkerModel } from './dispatch.ts';
 import { workerCall, WorkerFailed, WorkerTruncated } from './errors.ts';
 import { INSPECTION_CALL_LIMIT, type Inspection } from './inspection.ts';
 import { StageWorker, type WorkerInput } from './run.ts';
-import { UnitWorker, type UnitInput } from './apply.ts';
+import { UnitWorker, type Checks, type UnitInput } from './apply.ts';
 import { EDITING_CALL_LIMIT, type Editing } from './editing.ts';
 
-const STAGE_TIMEOUT_SECONDS = 180, UNIT_TIMEOUT_SECONDS = 900;
+const STAGE_TIMEOUT_SECONDS = 180, UNIT_TIMEOUT_SECONDS = 1800;
 const path = Type.String({ description: 'Workspace-relative path within the inspection scope' });
 const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: {} });
 
@@ -74,9 +74,21 @@ function inspectionTools(inspection: Inspection): SessionTools {
   ];
 }
 
-function editingTools(editing: Editing): SessionTools {
+function editingTools(editing: Editing, checks: Checks | undefined): SessionTools {
   const file = Type.String({ description: 'Workspace-relative file path' });
+  const verify = checks ? [
+    defineTool({
+      name: 'run_checks', label: 'Run checks',
+      description: `Run the project's verify commands in order, stopping at the first failure: ${checks.commands.join(' ; ')}. Returns exit codes and the end of each output.`,
+      parameters: Type.Object({}),
+      async execute(_id, _args, toolSignal) {
+        toolSignal?.throwIfAborted();
+        return output(await checks.run(toolSignal));
+      },
+    }),
+  ] : [];
   return [
+    ...verify,
     defineTool({
       name: 'read_file', label: 'Read file', description: 'Read a regular UTF-8 text file up to 256 KiB anywhere in the workspace, except hidden paths.',
       parameters: Type.Object({ path: file }),
@@ -183,8 +195,10 @@ const runSession = Effect.fn('runSession')(function* (
 export const inspectWithPi = (ctx: ExtensionCommandContext, model: StageModel, system: string, input: WorkerInput, inspection: Inspection) =>
   runSession(ctx, model, system, input, inspectionTools(inspection), INSPECTION_CALL_LIMIT, 'Inspection call budget exhausted; narrow the question or scope');
 
-export const implementWithPi = (ctx: ExtensionCommandContext, model: StageModel, system: string, input: UnitInput, editing: Editing) =>
-  runSession(ctx, model, system, input, editingTools(editing), EDITING_CALL_LIMIT, 'Tool call budget exhausted; split the unit or narrow its scope');
+export const implementWithPi = (
+  ctx: ExtensionCommandContext, model: StageModel, system: string, input: UnitInput, editing: Editing, checks: Checks | undefined,
+) =>
+  runSession(ctx, model, system, input, editingTools(editing, checks), EDITING_CALL_LIMIT, 'Tool call budget exhausted; split the unit or narrow its scope');
 
 export const completeWithPi = Effect.fn('completeWithPi')(function* (
   ctx: ExtensionCommandContext,
@@ -224,8 +238,8 @@ export const piUnitWorker = (ctx: ExtensionCommandContext) => UnitWorker.of({
     const resolved = stageModel(ctx, dispatch);
     return resolved && describeStageModel(resolved);
   }),
-  run: ({ system, input, editing, dispatch }) => requireStageModel(ctx, dispatch).pipe(
-    Effect.flatMap(model => implementWithPi(ctx, model, system, input, editing)),
+  run: ({ system, input, editing, checks, dispatch }) => requireStageModel(ctx, dispatch).pipe(
+    Effect.flatMap(model => implementWithPi(ctx, model, system, input, editing, checks)),
     Effect.timeoutOrElse({
       duration: `${UNIT_TIMEOUT_SECONDS} seconds`,
       orElse: () => Effect.fail(new WorkerFailed({ message: `Implementation timed out after ${UNIT_TIMEOUT_SECONDS} seconds` })),

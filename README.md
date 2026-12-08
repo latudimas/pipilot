@@ -53,26 +53,36 @@ The journal records which model and thinking level produced each artifact (`prod
 ## Apply a reviewed plan
 
 ```text
+/pipilot apply <run-id> --verify "npm run typecheck" --verify "npm test"
+/pipilot apply <run-id> --verify "cargo test" --verify-timeout 1200 --model implement=anthropic/claude-opus-5-5:high
 /pipilot apply <run-id>
-/pipilot apply <run-id> --model implement=anthropic/claude-opus-5-5:high
 ```
 
 `apply` works on a run at `ready`. Like Meta7, it writes directly to the project repository on whatever branch is checked out. It does not check the branch and does not create one, so check out the branch you want first. It refuses to start if the working tree has uncommitted changes outside `.pipilot/`, and lists them. Run it from the repository root. The run's plan must include unit write scopes, which runs started before scopes were added don't have.
 
 For each unit, in dependency order:
 
-1. **Implement.** A fresh in-memory Pi session gets the brief, the approved design, the unit (requirements, invariants, scope and planned checks), and summaries of the units already finished. Its tools can read any visible workspace file up to 256 KiB, and can write, edit, or delete files only inside the unit's scope. Hidden paths such as `.git/` and `.pipilot/` are off limits. There is no shell and no test runner in this version, and there are at most 160 tool calls per attempt.
+1. **Implement.** A fresh in-memory Pi session gets the brief, the approved design, the unit (requirements, invariants, scope and planned checks), and summaries of the units already finished. Its tools can read any visible workspace file up to 256 KiB, and can write, edit, or delete files only inside the unit's scope. Hidden paths such as `.git/` and `.pipilot/` are off limits. With verify commands, it also gets `run_checks`, which runs exactly those commands and returns their exit codes and the end of their output, so it can fix failures before it replies; it can call `run_checks` at most 8 times per attempt. It has no other way to run commands. There are at most 160 tool calls per attempt.
 2. **Gate.** PiPilot checks the result in code, not with a model:
    - Scope: every changed file must be inside the unit's scope.
    - Manifest: a dependency manifest or lockfile can change only if the scope lists its exact path.
    - Static: added lines must not contain `TODO`, `FIXME`, `HACK`, `XXX`, stubs such as "not implemented", or lint and type-check suppressions such as `@ts-ignore` and `eslint-disable`.
    - Leakage: added lines and the commit message must not mention the planning tool. A plan ID in the commit message fails the gate; a plan ID in code only warns, because names like `R1` can be legitimate.
+   - Run: PiPilot runs each `--verify` command itself, in order, from the repository root, and every one must exit 0. It stops at the first failure. The worker's claims about tests are not trusted; only this run counts. A failure's exit code and the end of its output go back to the worker as a finding.
 3. **Repair or block.** If a gate fails, the worker gets one more attempt with the findings. If the second attempt also fails, the apply is blocked and the unit's changes stay in the working tree for you to inspect. A change outside the scope blocks at once, because the worker cannot undo it.
-4. **Commit.** PiPilot stages only the unit's files and commits them with the worker's message. Your git hooks run. The journal records the intended message before committing, so a commit that landed just before an interruption is recognized on the next run, not made twice.
+4. **Commit.** If the gates pass, PiPilot stages only the unit's files and commits them with the worker's message. Your git hooks run. The journal records the intended message before committing, so a commit that landed just before an interruption is recognized on the next run, not made twice.
 
-A unit whose code already does what it requires can be skipped without a commit. Run `/pipilot apply <run-id>` again to continue after an interruption, a provider error, or a block; committed units never run again. The model for `implement` can be set at `start` or on the first `apply`, and is then frozen for the run. Artifacts go to `apply/<unit>/` in the run directory: the worker's report and the gate results for each attempt.
+A unit whose code already does what it requires can be skipped without a commit. Run `/pipilot apply <run-id>` again to continue after an interruption, a provider error, or a block; committed units never run again. The model for `implement` can be set at `start` or on the first `apply`. The `--verify` commands and `--verify-timeout` (in seconds, default 600, at most 3600) are given on the first `apply`. All of these are then fixed for the run: a later `apply` with different settings is refused, so run it without flags to continue. Artifacts go to `apply/<unit>/` in the run directory: the worker's report and, for each attempt, the gate results with each command's exit code, duration, output size and digest, and the last 8 KiB of its output.
 
-`applied` means each unit passed these gates and was committed. Neither PiPilot nor the worker has run your tests yet. Running tests is the next phase, and it will use verify commands you supply.
+### Verify commands
+
+- Give each command as one quoted argument. It runs through your shell from the repository root, with `CI=1` and colors turned off. Use at most 8.
+- They run on your machine with your permissions, exactly as if you typed them, and they are not sandboxed. Test and build scripts in the repository, including ones the worker just wrote, run with them. Give only commands you would run yourself on this checkout.
+- When a command times out, PiPilot stops it and every process it started, and the gate fails.
+- A command that leaves files outside the unit's scope, such as coverage reports or build output, blocks the unit. Ignore such files in `.gitignore`.
+- Choose commands that finish in reasonable time. They run after every attempt of every unit, and the worker may run them too.
+
+`applied` means each unit passed these gates, including your verify commands when you gave some, and was committed. Without `--verify`, nothing ran your tests, and each gate report warns about it. A model that checks whether the tests actually cover each planned check is the next phase.
 
 ## Scoped repository inspection
 
@@ -103,7 +113,7 @@ Tool results are sent to the selected model. Grant only the directory you want t
   r2/...           # next reviewed revision after reopening design or evidence
   apply/implement.md          # frozen implementation prompt
   apply/<unit>/report-1.md    # worker summary for the first attempt
-  apply/<unit>/gates-1.json   # gate findings and warnings for that attempt
+  apply/<unit>/gates-1.json   # gate findings, warnings, and verify command results for that attempt
   BLOCKED.md       # first recorded blocker, later ones in blockers/
 ```
 
@@ -132,4 +142,4 @@ Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider
 
 ## Scope
 
-PiPilot is inspired by [Meta7](https://gist.github.com/r17x/fb5d68381fa4cc4630b42740f72a1225), r17x's design workflow (a reference copy is in [docs/reference/meta7](docs/reference/meta7/)). The staged pipeline, the separate cross-check and review, the plan invariants and write scopes, and the inverted-contract check rules are adapted from it. `apply` follows Meta7's implementation mode: it writes directly to the repository and commits after gates. It runs one unit at a time, and gates in code rather than with gate agents. Meta7 assigns a fixed model tier to each wave. PiPilot does not hard-code model tiers, because Pi works with many providers; you set a model per stage instead. [PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, and they use the same model unless you set per-stage models. They are not human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, or formal proof engine in this version. `apply` runs units one at a time, does not yet run verify commands, and has no model-based verify gate. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.
+PiPilot is inspired by [Meta7](https://gist.github.com/r17x/fb5d68381fa4cc4630b42740f72a1225), r17x's design workflow (a reference copy is in [docs/reference/meta7](docs/reference/meta7/)). The staged pipeline, the separate cross-check and review, the plan invariants and write scopes, and the inverted-contract check rules are adapted from it. `apply` follows Meta7's implementation mode: it writes directly to the repository and commits after gates. It runs one unit at a time, and gates in code rather than with gate agents. Meta7 assigns a fixed model tier to each wave. PiPilot does not hard-code model tiers, because Pi works with many providers; you set a model per stage instead. [PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, and they use the same model unless you set per-stage models. They are not human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, or formal proof engine in this version. `apply` runs units one at a time and has no model-based verify gate yet. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.

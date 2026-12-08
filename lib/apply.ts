@@ -8,7 +8,8 @@ import * as Schema from 'effect/Schema';
 import { parseImplementReplyEffect, type ImplementReply, type Plan, type PlanUnit } from './contract.ts';
 import type { StageDispatch, WorkerModel } from './dispatch.ts';
 import { createEditing, withinScope, type Editing } from './editing.ts';
-import { ApplyRefused, JournalCorrupt, storage, workerCall, type GitFailed, type WorkerFailed, type WorkerTruncated } from './errors.ts';
+import { ApplyRefused, InvalidInput, JournalCorrupt, storage, workerCall, type GitFailed, type WorkerFailed, type WorkerTruncated } from './errors.ts';
+import { DEFAULT_VERIFY_TIMEOUT_SECONDS, describeRun, MAX_VERIFY_COMMANDS, passed, runVerify, VerifyCommand, VerifyRun, VerifyTimeout } from './verify.ts';
 import { changedPaths, commit as gitCommit, headCommit, headSubject, repositoryRoot, stage, unstage, type AddedLine } from './git.ts';
 import { commit, inTransaction, latestState, recordState, withJournal, type ApplyState, type JournalState, type Source, type UnitProgress } from './journal.ts';
 import {
@@ -17,6 +18,7 @@ import {
 } from './run.ts';
 
 const MAX_GATE_ATTEMPTS = 2, MAX_WORKER_FAILURES = 2, MAX_FINDINGS = 50, NOTE_LIMIT = 500, LIST_PREVIEW = 20;
+const CHECK_CALL_LIMIT = 8, RUN_FINDING_TAIL = 4000;
 const PROMPT_ARTIFACT = 'apply/implement.md';
 const STUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:TODO|FIXME|HACK|XXX)\b/, 'leftover marker comment'],
@@ -31,7 +33,7 @@ const MANIFESTS = new Set([
 ]);
 
 export const GateFinding = Schema.Struct({
-  gate: Schema.Literals(['scope', 'manifest', 'empty', 'static', 'leakage']),
+  gate: Schema.Literals(['scope', 'manifest', 'empty', 'static', 'leakage', 'run']),
   path: Schema.optionalKey(Schema.String),
   detail: Schema.String,
 });
@@ -41,6 +43,7 @@ export const GateReport = Schema.Struct({
   paths: Schema.Array(Schema.String),
   findings: Schema.Array(GateFinding),
   warnings: Schema.Array(GateFinding),
+  runs: Schema.optionalKey(Schema.Array(VerifyRun)),
 });
 export type GateReport = typeof GateReport.Type;
 const readGateReport = jsonArtifact(Schema.decodeEffect(Schema.fromJsonString(GateReport)));
@@ -59,15 +62,33 @@ export interface UnitInput {
   readonly completed: ReadonlyArray<{ readonly summary: string; readonly outcome: 'committed' | 'skipped' }>;
   readonly findings?: ReadonlyArray<GateFinding>;
   readonly pendingChanges?: ReadonlyArray<string>;
+  readonly verifyCommands?: ReadonlyArray<string>;
+}
+export interface CheckResult {
+  readonly command: string;
+  readonly passed: boolean;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly outputTail: string;
+}
+export interface Checks {
+  readonly commands: ReadonlyArray<string>;
+  run(signal?: AbortSignal): Promise<{ readonly runs: ReadonlyArray<CheckResult> }>;
 }
 export interface UnitRequest {
   readonly system: string;
   readonly input: UnitInput;
   readonly editing: Editing;
+  readonly checks?: Checks;
   readonly dispatch?: StageDispatch;
 }
 export type UnitCallback = (request: UnitRequest & { readonly signal: AbortSignal }) => string | Promise<string>;
-export interface ApplyOptions { readonly dispatch?: StageDispatch }
+export interface ApplyOptions {
+  readonly dispatch?: StageDispatch;
+  readonly verify?: ReadonlyArray<string>;
+  readonly verifyTimeout?: number;
+}
 
 export class UnitWorker extends Context.Service<UnitWorker, {
   readonly describe: (dispatch: StageDispatch | undefined) => Effect.Effect<WorkerModel | undefined>;
@@ -114,9 +135,35 @@ function lineFindings(added: ReadonlyArray<AddedLine>, ids: ReadonlyArray<string
   return { findings, warnings };
 }
 
-const runGates = Effect.fnUntraced(function* (root: string, unit: PlanUnit, reply: ImplementReply, ids: ReadonlyArray<string>) {
+function createChecks(root: string, commands: ReadonlyArray<string>, timeoutSeconds: number): Checks {
+  let calls = 0;
+  return {
+    commands,
+    run: signal => {
+      if (++calls > CHECK_CALL_LIMIT) {
+        return Promise.reject(new ApplyRefused({ message: 'run_checks budget exhausted for this attempt; finish and reply' }));
+      }
+      const results = Effect.map(runVerify(root, commands, timeoutSeconds), runs => ({
+        runs: runs.map(run => ({
+          command: run.command, passed: passed(run), exitCode: run.exitCode, timedOut: run.timedOut,
+          durationMs: run.durationMs, outputTail: run.outputTail,
+        })),
+      }));
+      return Effect.runPromise(results, signal ? { signal } : undefined);
+    },
+  };
+}
+
+const runFindings = (runs: ReadonlyArray<VerifyRun>): GateFinding[] => runs.filter(run => !passed(run)).map(run => ({
+  gate: 'run',
+  detail: `${describeRun(run)}\n${run.outputTail.slice(-RUN_FINDING_TAIL)}`,
+}));
+
+const runGates = Effect.fnUntraced(function* (
+  root: string, unit: PlanUnit, reply: ImplementReply, ids: ReadonlyArray<string>, runs: ReadonlyArray<VerifyRun>, verifying: boolean,
+) {
   const changed = yield* changedPaths(root);
-  const findings: GateFinding[] = [];
+  const findings: GateFinding[] = [...runFindings(runs)];
   for (const path of changed) {
     if (!withinScope(path, unit.scope)) findings.push({ gate: 'scope', path, detail: 'changed outside the unit scope' });
     else if (MANIFESTS.has(basename(path)) && !unit.scope.includes(path)) {
@@ -136,7 +183,11 @@ const runGates = Effect.fnUntraced(function* (root: string, unit: PlanUnit, repl
     passed: !findings.length,
     paths: [...staged.paths],
     findings: findings.slice(0, MAX_FINDINGS),
-    warnings: lines.warnings.slice(0, MAX_FINDINGS),
+    warnings: [
+      ...(verifying ? [] : [{ gate: 'run' as const, detail: 'no verify commands were given, so no tests or builds ran' }]),
+      ...lines.warnings,
+    ].slice(0, MAX_FINDINGS),
+    runs,
   };
   return report;
 });
@@ -175,6 +226,8 @@ const startApply = Effect.fnUntraced(function* (db: DatabaseSync, root: string, 
     revision: state.revision, base, status: 'running', failures: 0, note: 'Apply started',
     units: unitOrder(plan).map(id => ({ id, status: 'pending', attempts: 0 })),
     ...(options.dispatch && { dispatch: options.dispatch }),
+    ...(options.verify?.length && { verify: options.verify }),
+    ...(options.verifyTimeout !== undefined && { verifyTimeout: options.verifyTimeout }),
   };
   yield* recordState(db, 'apply_started', { ...state, files, apply });
 });
@@ -213,10 +266,16 @@ const implementUnit = Effect.fnUntraced(function* (
     return yield* new ApplyRefused({ message: `Uncommitted changes outside ${unit.id}'s scope: ${preview(outside)}. Commit or stash them, then apply again` });
   }
   const input = yield* unitInput(state, contents, plan, apply, progress, unit);
+  const verify = apply.verify ?? [], timeout = apply.verifyTimeout ?? DEFAULT_VERIFY_TIMEOUT_SECONDS;
   const request: UnitRequest = {
     system: yield* artifactText(contents, PROMPT_ARTIFACT),
-    input: pending.length ? { ...input, pendingChanges: pending } : input,
+    input: {
+      ...input,
+      ...(pending.length && { pendingChanges: pending }),
+      ...(verify.length && { verifyCommands: verify }),
+    },
     editing: createEditing(root, unit.scope).tools,
+    ...(verify.length && { checks: createChecks(root, verify, timeout) }),
     ...((apply.dispatch ?? state.dispatch?.implement) && { dispatch: apply.dispatch ?? state.dispatch?.implement }),
   };
   const worker = yield* UnitWorker;
@@ -246,20 +305,22 @@ const implementUnit = Effect.fnUntraced(function* (
     yield* recordState(db, 'unit_blocked', { ...state, files, apply: withUnit({ status: 'blocked', attempts, note }, { status: 'blocked', failures: 0, note }) });
     return false;
   }
-  const gates = yield* runGates(root, unit, answer, planIds(plan));
-  const gatePath = `${unitDir(unit.id)}/gates-${attempts}.json`;
-  const files = yield* saveArtifacts(dir, state.files, [
-    [`${unitDir(unit.id)}/report-${attempts}.md`, answer.summary + '\n'],
-    [gatePath, json(gates)],
-  ]);
-  if (answer.outcome === 'unchanged' && !gates.paths.length && gates.findings.every(finding => finding.gate !== 'scope')) {
+  const reportPath = `${unitDir(unit.id)}/report-${attempts}.md`;
+  if (answer.outcome === 'unchanged' && !(yield* changedPaths(root)).length) {
+    const files = yield* saveArtifacts(dir, state.files, [[reportPath, answer.summary + '\n']]);
     const note = `${unit.id}: no changes needed`;
     yield* recordState(db, 'unit_skipped', { ...state, files, apply: withUnit({ status: 'skipped', attempts, note }, { failures: 0, note }) });
     return true;
   }
+  if (verify.length) yield* Effect.sync(() => observe(`verify · ${unit.id} · ${verify.length} command(s)`));
+  const runs = verify.length ? yield* runVerify(root, verify, timeout) : [];
+  const gates = yield* runGates(root, unit, answer, planIds(plan), runs, verify.length > 0);
+  const gatePath = `${unitDir(unit.id)}/gates-${attempts}.json`;
+  const files = yield* saveArtifacts(dir, state.files, [[reportPath, answer.summary + '\n'], [gatePath, json(gates)]]);
   const strays = gates.findings.filter(finding => finding.gate === 'scope').map(finding => finding.path ?? '');
   if (strays.length) {
-    const note = `${unit.id}: files changed outside its scope: ${preview(strays)}. Revert them, then apply again`;
+    const cause = verify.length ? ' A verify command may have created them; if so, ignore them in .gitignore.' : '';
+    const note = `${unit.id}: files changed outside its scope: ${preview(strays)}. Revert them, then apply again.${cause}`;
     yield* recordState(db, 'unit_blocked', {
       ...state, files, apply: withUnit({ status: 'blocked', attempts, findings: gatePath, note }, { status: 'blocked', failures: 0, note }),
     });
@@ -357,9 +418,35 @@ const reopen = Effect.fn('applyReopen')(function* (db: DatabaseSync) {
   yield* commit(db);
 }, (effect, db) => inTransaction(db, effect));
 
+const settingsChanged = (apply: ApplyState, options: ApplyOptions) =>
+  (options.dispatch !== undefined && JSON.stringify(options.dispatch) !== JSON.stringify(apply.dispatch))
+  || (options.verify !== undefined && JSON.stringify(options.verify) !== JSON.stringify(apply.verify ?? []))
+  || (options.verifyTimeout !== undefined && options.verifyTimeout !== (apply.verifyTimeout ?? DEFAULT_VERIFY_TIMEOUT_SECONDS));
+
+const VerifyCommands = Schema.Array(VerifyCommand).check(Schema.isMaxLength(MAX_VERIFY_COMMANDS));
+
+const checkVerifyOptions = Effect.fnUntraced(function* (options: ApplyOptions) {
+  if (options.verify !== undefined && !Schema.is(VerifyCommands)(options.verify)) {
+    return yield* new InvalidInput({ message: `Give at most ${MAX_VERIFY_COMMANDS} --verify commands, each one non-empty line of at most 1000 characters` });
+  }
+  if (options.verifyTimeout !== undefined && !Schema.is(VerifyTimeout)(options.verifyTimeout)) {
+    return yield* new InvalidInput({ message: 'Expected --verify-timeout in whole seconds from 1 to 3600' });
+  }
+  if (options.verifyTimeout !== undefined && !options.verify?.length) {
+    return yield* new InvalidInput({ message: '--verify-timeout needs at least one --verify command' });
+  }
+});
+
 export const applyEffect = Effect.fn('apply')(function* (cwd: string, id: string, options: ApplyOptions = {}) {
+  yield* checkVerifyOptions(options);
   const { root, dir } = yield* runDirectory(cwd, id);
   yield* withJournal(dir, false, Effect.fnUntraced(function* (db: DatabaseSync) {
+    const started = (yield* latestState(db)).apply;
+    if (started && settingsChanged(started, options)) {
+      return yield* new ApplyRefused({
+        message: 'This apply already started; its model and verify settings are fixed. Run /pipilot apply <run-id> without them to continue',
+      });
+    }
     yield* reopen(db);
     while (yield* step(db, root, dir, options)) {}
   }));
