@@ -1,7 +1,9 @@
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { advance, start, status } from './lib/run.mjs';
+import { inspectWithPi } from './lib/worker.ts';
 
-const usage = '/pipilot start <brief> [evidence-file ...] | status <run-id> | resume <run-id>';
+type Inspection = Parameters<typeof inspectWithPi>[3];
+const usage = '/pipilot start [--inspect <directory>] <brief> [evidence-file ...] | status <run-id> | resume <run-id>';
 
 function argumentsOf(line: string): string[] {
   const tokens: string[] = [];
@@ -26,16 +28,20 @@ export default function pipilot(pi: ExtensionAPI) {
     description: 'Turn a brief into a reviewed plan. Type /pipilot for usage.',
     handler: async (line: string, ctx: ExtensionCommandContext) => {
       try {
-        const [verb, target, ...sources] = argumentsOf(line);
+        const [verb, ...args] = argumentsOf(line);
         if (!verb || verb === 'help') { report(pi, usage); return; }
+        const scoped = verb === 'start' && args[0] === '--inspect';
+        const inspectPath = scoped ? args.splice(0, 2)[1] : undefined;
+        const [target, ...sources] = args;
         if (!target || !['start','status','resume'].includes(verb) || (verb !== 'start' && sources.length)) throw new Error(usage);
         if (verb !== 'status' && !ctx.model) throw new Error('Select a model with /model first');
-        const id = verb === 'start' ? start(ctx.cwd, target, sources) : target;
+        const id = verb === 'start' ? start(ctx.cwd, target, sources, { inspectPath }) : target;
         if (verb === 'start') report(pi, `PiPilot run ${id} created. Resume with /pipilot resume ${id}`);
         const run = verb === 'status' ? status(ctx.cwd, id) : await advance(ctx.cwd, id,
-          async ({ system, input }: { system: string; input: unknown }) => {
+          async ({ system, input, inspection }: { system: string; input: unknown; inspection?: Inspection }) => {
             const timeout = AbortSignal.timeout(180_000);
             const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+            if (inspection) return inspectWithPi(ctx, system, input, inspection, signal);
             const response = await ctx.modelRegistry.complete(ctx.model!, {
               systemPrompt: system,
               messages: [{ role: 'user', content: JSON.stringify(input), timestamp: Date.now() }],

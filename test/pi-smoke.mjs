@@ -10,52 +10,88 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { status } from '../lib/run.mjs';
 
-const dir = mkdtempSync(join(tmpdir(),'pipilot-smoke-'));
-const profile = join(dir,'profile'); mkdirSync(profile);
-writeFileSync(join(dir,'my brief.md'),'Keep drafts.');
-writeFileSync(join(dir,'storage.md'),'Store drafts locally. Scratch notes.');
-const requests=[];
-const server=createServer(async(req,res)=>{
-  let data=''; for await(const chunk of req)data+=chunk;
-  const payload=JSON.parse(data);
-  requests.push(payload);
-  const plan={requirements:[{id:'R1',text:'Keep drafts'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],dependsOn:[],checks:['Draft survives reload']}]};
-  const replies=[
-    {requirements:plan.requirements,questions:[{id:'Q1',question:'How are drafts stored?',scope:'storage.md'}]},
-    {findings:[{text:'Use local storage.',citations:[{path:'storage.md',quote:'Store drafts locally.'}],assumptions:[],gaps:[]}]},
-    {verdict:'accept',notes:'Verified against storage.md.'},
+const plan = {requirements:[{id:'R1',text:'Keep drafts'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],dependsOn:[],checks:['Draft survives reload']}]};
+const tool = (name, args) => ({name,arguments:JSON.stringify(args)});
+
+async function smoke(scoped) {
+  const dir = mkdtempSync(join(tmpdir(),'pipilot-smoke-'));
+  const profile = join(dir,'profile'); mkdirSync(profile);
+  mkdirSync(join(dir,'repo scope'));
+  writeFileSync(join(dir,'my brief.md'),'Keep drafts.');
+  writeFileSync(join(dir,'AGENTS.md'),'UNPINNED_CONTEXT_MARKER');
+  const storage = scoped ? 'repo scope/storage.md' : 'storage.md';
+  writeFileSync(join(dir,storage),'Store drafts locally. Scratch notes.');
+  writeFileSync(join(dir,'repo scope/checks.md'),'Verify reload.');
+  const requests = [];
+  const replies = [
+    {requirements:plan.requirements,questions:[{id:'Q1',question:'How are drafts stored?',scope:storage}]},
+    ...(scoped ? [tool('list_dir',{path:'repo scope'}),tool('read_file',{path:storage})] : []),
+    {findings:[{text:'Use local storage.',citations:[{path:storage,quote:'Store drafts locally.'}],assumptions:[],gaps:[]}]},
+    ...(scoped ? [tool('search_text',{path:storage,query:'Store drafts locally.'})] : []),
+    {verdict:'accept',notes:`Verified against ${storage}.`},
     {design:'Persist drafts.',plan},
+    ...(scoped ? [tool('read_file',{path:'repo scope/checks.md'})] : []),
     {verdict:'approve',report:'R1 has a reload check.'},
   ];
-  const content=JSON.stringify(replies[requests.length-1]);
-  res.writeHead(200,{'Content-Type':'text/event-stream'});
-  for(const [delta,finish_reason] of [[{role:'assistant',content},null],[{},'stop']]){
-    res.write(`data: ${JSON.stringify({id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta,finish_reason}]})}\n\n`);
-  }
-  res.end('data: [DONE]\n\n');
-});
-server.listen(0,'127.0.0.1'); await once(server,'listening');
-const provider={baseUrl:`http://127.0.0.1:${server.address().port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture'}]};
-writeFileSync(join(profile,'models.json'),JSON.stringify({providers:{loopback:provider}}));
-const pi=spawn('pi',['--agent-dir',profile,'--mode','rpc','--provider','loopback','--model','fixture','--offline','--no-session','--no-extensions','--no-mcp','--no-context-files','-e',fileURLToPath(new URL('../extension.ts',import.meta.url))],{cwd:dir,stdio:['pipe','pipe','pipe']});
-const exit=once(pi,'exit');let stderr='';pi.stderr.on('data',c=>stderr+=c);
-const timer=setTimeout(()=>pi.kill('SIGKILL'),30000);
-try {
-  pi.stdin.write(JSON.stringify({id:'start',type:'prompt',message:'/pipilot start "my brief.md" storage.md'})+'\n');
-  for await (const line of createInterface({input:pi.stdout})) {
-    const msg=JSON.parse(line); if(msg.id==='start') {assert.equal(msg.success,true,JSON.stringify(msg));break;}
-  }
-  const [id]=readdirSync(join(dir,'.pipilot/runs'));const r=status(dir,id);
-  assert.equal(r.stage,'ready',r.note);assert.equal(requests.length,5);
-  const signals=[/Normalize the brief/,/Investigate only/,/Independently cross-check/,/smallest coherent design/,/Independently review/];
-  for(const [i,request] of requests.entries()){
-    assert.ok(!request.tools?.length);
-    assert.deepEqual(request.messages.map(m=>m.role),['system','user']);
-    assert.match(JSON.stringify(request.messages[0].content),/PiPilot design worker/);
-    assert.match(JSON.stringify(request.messages[0].content),signals[i]);
-  }
-  assert.match(JSON.stringify(requests[3].messages[1]),/Verified against storage.md/);
-  assert.doesNotMatch(JSON.stringify(requests[3].messages[1]),/Scratch notes/);
-  console.log('PASS: installed Pi → intake → exploration → cross-check → synthesis → review → ready');
-} catch(e){console.error(stderr);throw e;}
-finally{pi.stdin.end();await exit;clearTimeout(timer);server.close();rmSync(dir,{recursive:true,force:true});}
+  const server = createServer(async (req,res) => {
+    let data=''; for await (const chunk of req) data+=chunk;
+    const payload=JSON.parse(data);
+    const reply=replies[requests.length];
+    requests.push(payload);
+    if (!reply) { res.writeHead(400); res.end('Unexpected extra model request'); return; }
+    const delta=reply.name
+      ? {tool_calls:[{index:0,id:`call_${requests.length}`,type:'function',function:reply}]}
+      : {content:JSON.stringify(reply)};
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    for(const [change,finish_reason] of [[{role:'assistant',...delta},null],[{},reply.name?'tool_calls':'stop']]) {
+      res.write(`data: ${JSON.stringify({id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:change,finish_reason}]})}\n\n`);
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  const provider={baseUrl:`http://127.0.0.1:${server.address().port}/v1`,api:'openai-completions',apiKey:'local-fixture',models:[{id:'fixture'}]};
+  writeFileSync(join(profile,'models.json'),JSON.stringify({providers:{loopback:provider}}));
+  const pi=spawn('pi',['--agent-dir',profile,'--mode','rpc','--provider','loopback','--model','fixture','--offline','--no-session','--no-extensions','--no-mcp','--no-context-files','-e',fileURLToPath(new URL('../extension.ts',import.meta.url))],{cwd:dir,stdio:['pipe','pipe','pipe']});
+  const exit=once(pi,'exit');let stderr='';pi.stderr.on('data',c=>stderr+=c);
+  const timer=setTimeout(()=>pi.kill('SIGKILL'),30000);
+  try {
+    const message = scoped ? '/pipilot start --inspect "repo scope" "my brief.md"' : '/pipilot start "my brief.md" storage.md';
+    pi.stdin.write(JSON.stringify({id:'start',type:'prompt',message})+'\n');
+    for await (const line of createInterface({input:pi.stdout})) {
+      const msg=JSON.parse(line); if(msg.id==='start') { assert.equal(msg.success,true,JSON.stringify(msg)); break; }
+    }
+    const [id]=readdirSync(join(dir,'.pipilot/runs')); const run=status(dir,id);
+    assert.equal(run.stage,'ready',run.note); assert.equal(requests.length,replies.length);
+    const stages=scoped?[0,1,4,6,7]:[0,1,2,3,4];
+    const signals=[/Normalize the brief/,/Investigate only/,/Independently cross-check/,/smallest coherent design/,/Independently review/];
+    for(const [i,index] of stages.entries()) {
+      const request=requests[index];
+      assert.deepEqual(request.messages.map(m=>m.role),['system','user']);
+      assert.match(JSON.stringify(request.messages[0].content),/PiPilot design worker/);
+      assert.match(JSON.stringify(request.messages[0].content),signals[i]);
+    }
+    const inspectedRequests=[1,2,3,4,5,7,8];
+    for (const [i,request] of requests.entries()) {
+      assert.deepEqual((request.tools??[]).map(t=>t.function.name).sort(),scoped&&inspectedRequests.includes(i)?['list_dir','read_file','search_text']:[]);
+      assert.doesNotMatch(JSON.stringify(request.messages),/UNPINNED_CONTEXT_MARKER/);
+    }
+    assert.match(JSON.stringify(requests[stages[3]].messages[1]),/Verified against/);
+    assert.doesNotMatch(JSON.stringify(requests[stages[3]].messages[1]),/Scratch notes/);
+    if (scoped) {
+      const results = index => JSON.stringify(requests[index].messages.filter(m=>m.role==='tool'));
+      assert.match(results(2),/checks\.md/);
+      assert.match(results(3),/Scratch notes/);
+      assert.match(results(5),/Store drafts locally/);
+      assert.match(results(8),/Verify reload/);
+      assert.ok(run.observations['file:repo scope/checks.md']);
+      assert.ok(run.observations['file:repo scope/storage.md']);
+      writeFileSync(join(dir,'repo scope/checks.md'),'Changed after approval.');
+      assert.equal(status(dir,id).stage,'stale');
+    }
+    console.log(`PASS: installed Pi → ${scoped ? 'scoped in-memory inspection' : 'tool-free snapshot'} → reviewed plan`);
+  } catch(e) { console.error(stderr); throw e; }
+  finally { pi.stdin.end(); await exit; clearTimeout(timer); server.close(); rmSync(dir,{recursive:true,force:true}); }
+}
+
+await smoke(false);
+await smoke(true);

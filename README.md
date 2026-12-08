@@ -1,6 +1,6 @@
 # PiPilot
 
-A design-only extension for **Pi 1.8**: turn a brief and explicit evidence files into a validated work graph and a separately reviewed plan. It does not edit application files, run shell commands, or implement the plan.
+A design-only extension for **Pi 1.8**: turn a brief, optional evidence files, and optional scoped repository inspection into a validated work graph and a separately reviewed plan. It does not edit application files, run shell commands, or implement the plan.
 
 ```text
 brief + evidence → intake → [explore → cross-check] → synthesize → review → ready
@@ -26,9 +26,19 @@ In Pi, select an authenticated model and run:
 
 To try it from another repo, launch Pi **in that repo** with `pi -e /absolute/path/to/pipilot/extension.ts`. Paths for the brief and evidence are relative to that workspace. For example: `/pipilot start "docs/draft brief.md" src/storage.ts tests/storage.test.ts`. For ongoing use, Pi also accepts a local package path: `pi install /absolute/path/to/pipilot` (opt-in; not required).
 
-**What gets sent:** PiPilot uses the currently selected Pi model for each stage, in a fresh context without tools or conversation history. Explicitly include applicable project instructions and relevant code as evidence; don’t include secrets. Up to eight evidence files, 64 KiB per file and 96 KiB total serialized input.
+**What gets sent:** PiPilot uses the currently selected Pi model for each stage, in a fresh context without conversation history. By default it sends only the supplied files and stage inputs. Explicitly include applicable project instructions and relevant code as evidence; don’t include secrets. Up to eight evidence files, 64 KiB per file and 96 KiB total serialized input.
 
-Intake normalizes requirements and can open up to eight research questions. Each question gets an exploration call, and each finding (up to four per question) gets a separate cross-check against the frozen sources. Synthesis sees only the accepted findings and cross-check notes as research input, not rejected findings, worker transcripts, or the raw evidence files. If intake returns no questions, synthesis uses the supplied evidence directly. A fast-path run takes three calls; researched runs add at least two per question. A final review revision adds two calls. Provider charges may apply.
+Intake normalizes requirements and can open up to eight research questions. Each question gets an exploration stage, and each finding (up to four per question) gets a separate cross-check against the available sources. Synthesis sees only the accepted findings and cross-check notes as research input, not rejected findings, worker transcripts, or the raw evidence files. If intake returns no questions, synthesis uses the supplied evidence directly. A fast-path run takes three calls; researched runs add at least two per question. A final review revision adds two calls. Provider charges may apply.
+
+## Scoped repository inspection
+
+```text
+/pipilot start --inspect src "docs/draft brief.md" AGENTS.md
+```
+
+`--inspect <directory>` authorizes exploration, cross-check, and final review workers to inspect that workspace-relative directory (`.` explicitly authorizes the workspace). The scope is frozen for `resume`; intake and synthesis stay tool-free. Each inspecting worker is a fresh in-memory Pi SDK session with only `list_dir` (one level), `read_file` (UTF-8 text, up to 64 KiB), and `search_text` (literal search within one file). Hidden paths, symlinks, traversal outside the scope, shell commands, and write tools are unavailable. There are at most 24 tool calls and 192 KiB of inspected input per worker, and 128 distinct recorded paths per run. These are application checks, not an OS sandbox.
+
+Tool results are sent to the selected model. Grant only the directory you want the model to see; regular files can still contain secrets. The SDK workers use the active Pi profile for credentials and model configuration, without loading other extensions or workspace context automatically. Providers registered only by another extension may not be available in these workers. Scoped workers may make multiple model calls per stage.
 
 ## Outputs and recovery
 
@@ -36,7 +46,7 @@ Intake normalizes requirements and can open up to eight research questions. Each
 .pipilot/runs/<run-id>/
   input.json       # frozen brief and evidence
   prompts.json     # frozen prompt pack
-  journal.sqlite   # stage events and SHA-256 hashes of recorded artifacts
+  journal.sqlite   # stage events, artifact hashes, and inspected path digests
   intake.json      # normalized requirements and research questions
   research/q1/a1/explore.json         # first question, first attempt
   research/q1/a1/cross-check-f1.json  # verdict for the first finding
@@ -54,7 +64,7 @@ The controller validates unique IDs, dependency references, acyclicity, nonempty
 - **Finding rejected:** re-explore only that question with the discrepancy notes and cross-check its new findings. One re-exploration is allowed per question. A failed cross-check call instead resumes at that finding without repeating exploration.
 - **Design rejected:** allow one targeted rewrite using the same accepted research, then review the new revision. Further rejection blocks. For missing evidence, start a new run with the additional files.
 - **Pi interrupted:** resume from the last committed stage. An in-flight call can be repeated (and billed again); files written before an interrupted commit do not count as accepted. Runs started before the new stages continue with their original frozen draft and review prompts.
-- **Changed or missing accepted artifact:** status shows `stale`; resume does not proceed. Start a new run to use changed inputs. Original workspace files are not monitored; approval is for the saved snapshot only.
+- **Changed or missing artifact or inspected evidence:** status shows `stale`; resume does not proceed. The journal pins the contents of files read or searched (including searches with no hits) and visible directory listings. Changing an explicit seed file only matters if it was also inspected; otherwise the frozen copy is authoritative. Start a new run to use changed inputs.
 - **Concurrent processes:** SQLite serializes writers per run; status remains readable. Use a local filesystem. Run state is not tamper-proof against someone who can rewrite the journal.
 
 ## Verify
@@ -68,4 +78,4 @@ Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider
 
 ## Scope
 
-[PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot; cross-check and review use separate contexts, not separate models or human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, automatic checkout inspection, formal proof engine, or `apply` command in this version. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.
+[PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, not separate models or human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, formal proof engine, or `apply` command in this version. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.
