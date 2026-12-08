@@ -57,7 +57,7 @@ test('rejected design routes once with feedback, preserving original revision',a
   const result=await advance(cwd,id,({stage,input})=>{
     stages.push(stage);
     if(stage==='synthesize' && stages.length===4) assert.match(input.previous.feedback,/Verdict: revise/);
-    return stages.length===3?review('revise'):happyPath(stage);
+    return stages.length===3?review('revise_design'):happyPath(stage);
   });
   assert.deepEqual(stages,['intake','synthesize','review','synthesize','review']);
   assert.equal(result.stage,'ready',result.note);assert.equal(result.revision,2);
@@ -65,7 +65,7 @@ test('rejected design routes once with feedback, preserving original revision',a
 });
 test('persistent rejection blocks rather than looping',async t=>{
   const cwd=workspace(t),id=start(cwd,'brief.md');
-  const r=await advance(cwd,id,({stage})=>stage==='review'?review('revise'):happyPath(stage));
+  const r=await advance(cwd,id,({stage})=>stage==='review'?review('revise_design'):happyPath(stage));
   assert.equal(r.stage,'blocked');assert.match(r.note,/budget/);
 });
 test('invalid responses are bounded and do not advance to review',async t=>{
@@ -138,10 +138,10 @@ test('content rejection reruns only its question; synthesis sees only the accept
           {questionId:'Q1',findings:[{...finding('save observed'),notes:'Verified: save observed'}]},
           {questionId:'Q2',findings:[{...finding('correct delete'),notes:'Verified: correct delete'}]},
         ],
-        ...(input.previous && {previous:{design:'Store drafts locally.\n',plan,feedback:'# Verdict: revise\n\nR1: check persistence on reopen.\n'}}),
+        ...(input.previous && {previous:{design:'Store drafts locally.\n',plan,feedback:'# Verdict: revise_design\n\nR1: check persistence on reopen.\n'}}),
       });
     }
-    if (stage === 'review' && calls.length === 10) return review('revise');
+    if (stage === 'review' && calls.length === 10) return review('revise_design');
     return happyPath(stage);
   });
   assert.equal(result.stage,'ready',result.note);
@@ -216,6 +216,7 @@ test('legacy draft runs still use their frozen prompts and revision route',async
   const cwd=workspace(t),id=start(cwd,'brief.md');
   const {dir,...state}=status(cwd,id);
   delete state.id;
+  delete state.reviewContract;
   const oldPack=JSON.stringify({shared:'old shared',draft:'old draft',review:'old review'});
   writeFileSync(join(dir,'prompts.json'),oldPack);
   state.stage='draft';

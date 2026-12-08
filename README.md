@@ -22,13 +22,14 @@ In Pi, select an authenticated model and run:
 /pipilot start examples/draft-brief.md
 /pipilot status <run-id>
 /pipilot resume <run-id>
+/pipilot resume <run-id> "docs/storage decision.md"
 ```
 
 To try it from another repo, launch Pi **in that repo** with `pi -e /absolute/path/to/pipilot/extension.ts`. Paths for the brief and evidence are relative to that workspace. For example: `/pipilot start "docs/draft brief.md" src/storage.ts tests/storage.test.ts`. For ongoing use, Pi also accepts a local package path: `pi install /absolute/path/to/pipilot` (opt-in; not required).
 
 **What gets sent:** PiPilot uses the currently selected Pi model for each stage, in a fresh context without conversation history. By default it sends only the supplied files and stage inputs. Explicitly include applicable project instructions and relevant code as evidence; don’t include secrets. Up to eight evidence files, 64 KiB per file and 96 KiB total serialized input.
 
-Intake normalizes requirements and can open up to eight research questions. Each question gets an exploration stage, and each finding (up to four per question) gets a separate cross-check against the available sources. Synthesis sees only the accepted findings and cross-check notes as research input, not rejected findings, worker transcripts, or the raw evidence files. If intake returns no questions, synthesis uses the supplied evidence directly. A fast-path run takes three calls; researched runs add at least two per question. A final review revision adds two calls. Provider charges may apply.
+Intake normalizes requirements and can open up to eight research questions. Each question gets an exploration stage, and each finding (up to four per question) gets a separate cross-check against the available sources. Synthesis sees only the accepted findings and cross-check notes as research input, not rejected findings, worker transcripts, or the raw evidence files. If intake returns no questions, synthesis uses the supplied evidence directly. A fast-path run takes three calls; researched runs add at least two per question. A design-only revision adds a synthesis and review call; an evidence revision also adds calls for its new research. Provider charges may apply.
 
 ## Scoped repository inspection
 
@@ -44,7 +45,8 @@ Tool results are sent to the selected model. Grant only the directory you want t
 
 ```text
 .pipilot/runs/<run-id>/
-  input.json       # frozen brief and evidence
+  input.json       # frozen brief and initial evidence
+  input-s1.json    # new cumulative evidence snapshot after an operator supplement
   prompts.json     # frozen prompt pack
   journal.sqlite   # stage events, artifact hashes, and inspected path digests
   intake.json      # normalized requirements and research questions
@@ -54,15 +56,18 @@ Tool results are sent to the selected model. Grant only the directory you want t
   r1/design.md
   r1/plan.json
   r1/REVIEW.md
-  r2/...           # only after a revision request
-  BLOCKED.md       # when a worker returns an explicit blocker
+  r1/review-result.json # structured verdict and any evidence payload
+  r2/...           # next reviewed revision after reopening design or evidence
+  BLOCKED.md       # first recorded blocker, later ones in blockers/
 ```
 
 The controller validates unique IDs, dependency references, acyclicity, nonempty checks, and requirement coverage before spending a review call. The reviewer judges whether the requirements and checks actually address the brief. `ready` means *reviewed design*, not proven correctness or passing implementation tests.
 
 - **Model error or malformed JSON:** stops at that stage. Use `resume` for one more attempt. A second failure blocks that stage. Provider/client retries may occur within a model call.
 - **Finding rejected:** re-explore only that question with the discrepancy notes and cross-check its new findings. One re-exploration is allowed per question. A failed cross-check call instead resumes at that finding without repeating exploration.
-- **Design rejected:** allow one targeted rewrite using the same accepted research, then review the new revision. Further rejection blocks. For missing evidence, start a new run with the additional files.
+- **Design revision (`revise_design`):** return to synthesis with the existing accepted research and review feedback, then review the new revision.
+- **Evidence revision (`revise_evidence`):** append targeted questions, cross-check their findings, then synthesize and review a new revision. Earlier accepted research is retained. If review requests a file not already supplied or inspected, it pauses for operator input rather than reading the requested path automatically. There is one automatic revision per route.
+- **Blocked pending operator input:** use `/pipilot resume <run-id> <new-evidence-file> [...]` with missing evidence or a text file recording your decision. PiPilot snapshots the new files before running another stage, preserves the original snapshots and accepted work, and keeps the original inspection scope. Supply new paths only; up to eight files per resume, sixteen evidence files and 192 KiB of serialized input including the brief overall. At most two operator supplements are allowed. Retry-budget blocks, stale runs, and old terminal blocks without a recovery checkpoint cannot be reopened this way.
 - **Pi interrupted:** resume from the last committed stage. An in-flight call can be repeated (and billed again); files written before an interrupted commit do not count as accepted. Runs started before the new stages continue with their original frozen draft and review prompts.
 - **Changed or missing artifact or inspected evidence:** status shows `stale`; resume does not proceed. The journal pins the contents of files read or searched (including searches with no hits) and visible directory listings. Changing an explicit seed file only matters if it was also inspected; otherwise the frozen copy is authoritative. Start a new run to use changed inputs.
 - **Concurrent processes:** SQLite serializes writers per run; status remains readable. Use a local filesystem. Run state is not tamper-proof against someone who can rewrite the journal.

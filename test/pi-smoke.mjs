@@ -13,7 +13,7 @@ import { status } from '../lib/run.mjs';
 const plan = {requirements:[{id:'R1',text:'Keep drafts'}],units:[{id:'save',summary:'Store drafts',requires:['R1'],dependsOn:[],checks:['Draft survives reload']}]};
 const tool = (name, args) => ({name,arguments:JSON.stringify(args)});
 
-async function smoke(scoped) {
+async function smoke(scoped, supplement = false) {
   const dir = mkdtempSync(join(tmpdir(),'pipilot-smoke-'));
   const profile = join(dir,'profile'); mkdirSync(profile);
   mkdirSync(join(dir,'repo scope'));
@@ -22,6 +22,7 @@ async function smoke(scoped) {
   const storage = scoped ? 'repo scope/storage.md' : 'storage.md';
   writeFileSync(join(dir,storage),'Store drafts locally. Scratch notes.');
   writeFileSync(join(dir,'repo scope/checks.md'),'Verify reload.');
+  writeFileSync(join(dir,'decision note.md'),'Local-only operation is mandatory.');
   const requests = [];
   const replies = [
     {requirements:plan.requirements,questions:[{id:'Q1',question:'How are drafts stored?',scope:storage}]},
@@ -31,6 +32,12 @@ async function smoke(scoped) {
     {verdict:'accept',notes:`Verified against ${storage}.`},
     {design:'Persist drafts.',plan},
     ...(scoped ? [tool('read_file',{path:'repo scope/checks.md'})] : []),
+    ...(supplement ? [
+      {verdict:'revise_evidence',report:'Need the operator’s storage decision.',missingPaths:['decision note.md']},
+      {findings:[{text:'Do not sync.',citations:[{path:'decision note.md',quote:'Local-only operation is mandatory.'}],assumptions:[],gaps:[]}]},
+      {verdict:'accept',notes:'Verified the local-only decision.'},
+      {design:'Persist only locally.',plan},
+    ] : []),
     {verdict:'approve',report:'R1 has a reload check.'},
   ];
   const server = createServer(async (req,res) => {
@@ -56,11 +63,24 @@ async function smoke(scoped) {
   const timer=setTimeout(()=>pi.kill('SIGKILL'),30000);
   try {
     const message = scoped ? '/pipilot start --inspect "repo scope" "my brief.md"' : '/pipilot start "my brief.md" storage.md';
-    pi.stdin.write(JSON.stringify({id:'start',type:'prompt',message})+'\n');
-    for await (const line of createInterface({input:pi.stdout})) {
-      const msg=JSON.parse(line); if(msg.id==='start') { assert.equal(msg.success,true,JSON.stringify(msg)); break; }
+    const lines = createInterface({input:pi.stdout})[Symbol.asyncIterator]();
+    async function prompt(id, message) {
+      pi.stdin.write(JSON.stringify({id,type:'prompt',message})+'\n');
+      for (;;) {
+        const line=await lines.next();
+        assert.equal(line.done,false,'Pi exited before replying');
+        const msg=JSON.parse(line.value);
+        if(msg.id===id) { assert.equal(msg.success,true,JSON.stringify(msg)); return; }
+      }
     }
-    const [id]=readdirSync(join(dir,'.pipilot/runs')); const run=status(dir,id);
+    await prompt('start',message);
+    const [id]=readdirSync(join(dir,'.pipilot/runs'));
+    if (supplement) {
+      assert.equal(status(dir,id).stage,'blocked');
+      assert.equal(requests.length,5);
+      await prompt('resume',`/pipilot resume ${id} "decision note.md"`);
+    }
+    const run=status(dir,id);
     assert.equal(run.stage,'ready',run.note); assert.equal(requests.length,replies.length);
     const stages=scoped?[0,1,4,6,7]:[0,1,2,3,4];
     const signals=[/Normalize the brief/,/Investigate only/,/Independently cross-check/,/smallest coherent design/,/Independently review/];
@@ -88,10 +108,17 @@ async function smoke(scoped) {
       writeFileSync(join(dir,'repo scope/checks.md'),'Changed after approval.');
       assert.equal(status(dir,id).stage,'stale');
     }
-    console.log(`PASS: installed Pi → ${scoped ? 'scoped in-memory inspection' : 'tool-free snapshot'} → reviewed plan`);
+    if (supplement) {
+      assert.equal(run.revision,2);
+      assert.ok(run.files['input-s1.json']);
+      assert.match(JSON.stringify(requests[5].messages[1]),/Local-only operation is mandatory/);
+      assert.match(JSON.stringify(requests[7].messages[1]),/Verified the local-only decision/);
+    }
+    console.log(`PASS: installed Pi → ${scoped ? 'scoped in-memory inspection' : supplement ? 'blocked and resumed with a decision note' : 'tool-free snapshot'} → reviewed plan`);
   } catch(e) { console.error(stderr); throw e; }
   finally { pi.stdin.end(); await exit; clearTimeout(timer); server.close(); rmSync(dir,{recursive:true,force:true}); }
 }
 
 await smoke(false);
 await smoke(true);
+await smoke(false,true);

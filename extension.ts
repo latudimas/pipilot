@@ -3,7 +3,7 @@ import { advance, start, status } from './lib/run.mjs';
 import { inspectWithPi } from './lib/worker.ts';
 
 type Inspection = Parameters<typeof inspectWithPi>[3];
-const usage = '/pipilot start [--inspect <directory>] <brief> [evidence-file ...] | status <run-id> | resume <run-id>';
+const usage = '/pipilot start [--inspect <directory>] <brief> [evidence-file ...] | status <run-id> | resume <run-id> [new-evidence-file ...]';
 
 function argumentsOf(line: string): string[] {
   const tokens: string[] = [];
@@ -33,7 +33,7 @@ export default function pipilot(pi: ExtensionAPI) {
         const scoped = verb === 'start' && args[0] === '--inspect';
         const inspectPath = scoped ? args.splice(0, 2)[1] : undefined;
         const [target, ...sources] = args;
-        if (!target || !['start','status','resume'].includes(verb) || (verb !== 'start' && sources.length)) throw new Error(usage);
+        if (!target || !['start','status','resume'].includes(verb) || (verb === 'status' && sources.length)) throw new Error(usage);
         if (verb !== 'status' && !ctx.model) throw new Error('Select a model with /model first');
         const id = verb === 'start' ? start(ctx.cwd, target, sources, { inspectPath }) : target;
         if (verb === 'start') report(pi, `PiPilot run ${id} created. Resume with /pipilot resume ${id}`);
@@ -48,8 +48,10 @@ export default function pipilot(pi: ExtensionAPI) {
             }, { signal });
             if (response.stopReason !== 'stop') throw new Error(`Model call ended with ${response.stopReason}`);
             return response.content.filter(c => c.type === 'text').map(c => c.text).join('');
-          }, (message: string) => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`));
-        report(pi, `PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}\nRun directory: ${run.dir}`);
+          }, (message: string) => ctx.ui.setStatus('pipilot', `PiPilot: ${message}`),
+          { evidencePaths: verb === 'resume' ? sources : [] });
+        const hint = run.stage === 'blocked' && run.recovery ? `\nAdd evidence or a decision note: /pipilot resume ${id} <file> [...]` : '';
+        report(pi, `PiPilot ${id} · ${run.stage} · revision ${run.revision}\n${run.note}${hint}\nRun directory: ${run.dir}`);
       } catch (e) {
         report(pi, `PiPilot error: ${e instanceof Error ? e.message : String(e)}`);
       } finally { ctx.ui.setStatus('pipilot', undefined); }

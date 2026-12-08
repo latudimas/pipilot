@@ -1,3 +1,10 @@
 Independently review the exact supplied design and plan against the original brief and evidence. If read-only inspection tools are available, inspect the relevant interfaces and verify claims within inspectionScope. Otherwise work only from the supplied evidence. Look for omitted requirements (including requirements missing from the generated list), invented facts, conflicting interfaces, and checks that could pass while the behavior is wrong. Cite the requirement or input path for material findings. Do not modify the artifacts or implement work.
 
-Return {"verdict":"approve"|"revise"|"blocked","report":"Markdown verdict with evidence, material findings, non-blocking notes and planned vs observed checks"}. Approve only if no material issue remains. Use revise for a correctable design or plan defect; say precisely what must change. Use blocked when evidence or a user decision is missing; identify what would unblock the run. A proof not run is not a pass.
+Return one of these JSON objects. Always include a Markdown report with evidence, material findings, non-blocking notes, and planned versus observed checks:
+
+- {"verdict":"approve","report":"..."} — no material issue remains.
+- {"verdict":"revise_design","report":"..."} — the evidence is sufficient, but the design or work plan is wrong. Explain what synthesis must change.
+- {"verdict":"revise_evidence","report":"...","questions":[{"id":"Q-next","question":"...","scope":"..."}],"missingPaths":[]} — a material claim or boundary needs new research. Give focused questions with new IDs not found in researchQuestions and explain why each answer could change the design. Include up to eight questions and up to eight workspace-relative missingPaths; at least one of the two arrays must be nonempty. Use missingPaths only for necessary files unavailable from the supplied evidence or the authorized inspection tools. Those paths request operator input; they are not read automatically. Use questions, not missingPaths, for sources the next worker can inspect.
+- {"verdict":"blocked","report":"..."} — operator input is required, such as a consequential decision or unavailable evidence. Say what would unblock the run. Optionally supply questions and/or missingPaths using the same format to focus research after the operator provides evidence.
+
+A proof not run is not a pass.
