@@ -82,7 +82,7 @@ node test/pi-smoke.ts             # real Pi CLI, temporary profile, loopback mod
 npm run vendor:effect -- --check  # verify the checked-in runtime matches the pinned source
 ```
 
-Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider response quality and formal correctness are not claimed. Run `npm run vendor:effect` after changing the pinned Effect version or its entry point; this is a maintainer step, not an install requirement.
+Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider response quality and formal correctness are not claimed. Run `npm run vendor:effect` after changing the pinned Effect version or its entry point. Both vendoring commands use a pinned esbuild fetched by npm on demand; ordinary development and extension use don't need it.
 
 ## Scope
 

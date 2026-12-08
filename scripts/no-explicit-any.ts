@@ -1,37 +1,29 @@
-import { parse } from '@babel/parser';
-import { globSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SyntaxKind, type Node } from 'typescript/unstable/ast';
+import { API } from 'typescript/unstable/sync';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
-const config: unknown = JSON.parse(readFileSync(join(root, 'tsconfig.json'), 'utf8'));
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every((item: unknown) => typeof item === 'string');
-if (!config || typeof config !== 'object' || !('include' in config) || !isStringArray(config.include)) {
-  throw new Error('Expected source patterns in tsconfig.json include');
-}
-const files = globSync(config.include, { cwd: root, exclude: ['**/node_modules/**'] }).sort();
-if (!files.length) throw new Error('No TypeScript sources found for the explicit-any check');
+// TypeScript 7.0.2 exposes its syntax tree through the version-pinned native API.
+const cwd = fileURLToPath(new URL('../', import.meta.url));
+const config = join(cwd, 'tsconfig.json');
+const api = new API({ cwd });
+try {
+  const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+  if (!project?.rootFiles.length) throw new Error('No TypeScript sources found for the explicit-any check');
 
-// TypeScript 7 does not expose the old compiler API at its package root.
-// Inspect TypeScript syntax rather than matching strings, comments, or identifiers.
-for (const file of files) {
-  const source = readFileSync(join(root, file), 'utf8');
-  const ast = parse(source, { sourceType: 'module', plugins: ['typescript'] });
-  function check(node: unknown): void {
-    if (Array.isArray(node)) {
-      const children: unknown[] = node;
-      children.forEach(check);
-    } else if (node && typeof node === 'object' && 'type' in node) {
-      if (node.type === 'TSAnyKeyword') {
-        const offset = 'start' in node && typeof node.start === 'number' ? node.start : 0;
-        const lines = source.slice(0, offset).split(/\r\n|[\r\n\u2028\u2029]/);
-        console.error(`${file}:${lines.length}:${lines[lines.length - 1].length + 1}: explicit any is not allowed`);
+  for (const file of project.rootFiles) {
+    const source = project.program.getSourceFile(file);
+    if (!source) throw new Error(`Could not load source file: ${file}`);
+    const visit = (node: Node): void => {
+      if (node.kind === SyntaxKind.AnyKeyword) {
+        const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
+        console.error(`${relative(cwd, file)}:${line + 1}:${character + 1}: explicit any is not allowed`);
         process.exitCode = 1;
       }
-      const children: unknown[] = Object.values(node);
-      children.forEach(check);
-    }
+      node.forEachChild(visit);
+    };
+    visit(source);
   }
-  check(ast);
+} finally {
+  api.close();
 }
