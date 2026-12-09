@@ -5,7 +5,7 @@ import { checkDispatch, describeModel, resolveDispatch, type DispatchSetting, ty
 import { InvalidInput, messageOf } from './lib/errors.ts';
 import { isWorkerStage } from './lib/contract.ts';
 import { advanceEffect, listEffect, RunObserver, StageWorker, startEffect, statusEffect, type RunListing, type RunStatus } from './lib/run.ts';
-import { applyEffect, UnitWorker, type ApplyOptions } from './lib/apply.ts';
+import { applyEffect, MAX_PARALLEL_UNITS, UnitWorker, type ApplyOptions } from './lib/apply.ts';
 import { piStageWorker, piUnitWorker } from './lib/worker.ts';
 
 const usage = [
@@ -13,7 +13,7 @@ const usage = [
   '/pipilot status [<run-id>]',
   '/pipilot list',
   '/pipilot resume <run-id> [new-evidence-file ...]',
-  '/pipilot apply <run-id> [--verify "<command>" ...] [--verify-timeout <seconds>] [--model implement|audit=<provider>/<model-id>[:<thinking>]] [--thinking implement|audit=<level>]',
+  '/pipilot apply <run-id> [--verify "<command>" ...] [--verify-timeout <seconds>] [--parallel <units>] [--model implement|audit=<provider>/<model-id>[:<thinking>]] [--thinking implement|audit=<level>]',
   'Stages: intake, explore, cross-check, synthesize, review, implement, audit. Unset stages use the current /model and thinking level.',
   'apply writes and commits each unit of a ready run on the current branch, starting from a clean working tree. Each --verify command and a read-only audit must pass before a unit is committed, and a final check covers the whole change; the settings are fixed when apply first starts.',
 ].join('\n');
@@ -89,20 +89,26 @@ const applySummary = (run: RunStatus) => {
   const retry = progress.status === 'applied' ? '' : `\nContinue with /pipilot apply ${run.id}`;
   const checks = progress.verify?.length ? `verify: ${progress.verify.join(' ; ')}` : 'no verify commands, so no tests ran';
   const final = progress.final ? ` · final check ${progress.final.status}` : '';
-  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done${final} · ${checks} · ${progress.note}${retry}`;
+  const parallel = progress.parallel ? ` · up to ${progress.parallel} units at once` : '';
+  return `\nApply: ${progress.status} · ${done} of ${progress.units.length} units done${final}${parallel} · ${checks} · ${progress.note}${retry}`;
 };
 
 const applyOptions = Effect.fnUntraced(function* (args: Array<string>, ctx: ExtensionCommandContext) {
   const settings: Array<DispatchSetting> = [];
   const verify: Array<string> = [];
-  let verifyTimeout: number | undefined;
+  let verifyTimeout: number | undefined, parallel: number | undefined;
   for (let index = 0; index < args.length;) {
     const flag = args[index];
-    if (flag !== '--model' && flag !== '--thinking' && flag !== '--verify' && flag !== '--verify-timeout') { index++; continue; }
+    if (flag !== '--model' && flag !== '--thinking' && flag !== '--verify' && flag !== '--verify-timeout' && flag !== '--parallel') { index++; continue; }
     const value = args[index + 1];
     if (value === undefined) return yield* new InvalidInput({ message: `${flag} needs a value\n${usage}` });
     args.splice(index, 2);
     if (flag === '--verify') verify.push(value);
+    else if (flag === '--parallel') {
+      if (parallel !== undefined) return yield* new InvalidInput({ message: 'Duplicate --parallel' });
+      if (!/^\d+$/.test(value)) return yield* new InvalidInput({ message: `Expected --parallel from 1 to ${MAX_PARALLEL_UNITS}` });
+      parallel = Number(value);
+    }
     else if (flag === '--verify-timeout') {
       if (verifyTimeout !== undefined) return yield* new InvalidInput({ message: 'Duplicate --verify-timeout' });
       if (!/^\d+$/.test(value)) return yield* new InvalidInput({ message: 'Expected --verify-timeout in whole seconds from 1 to 3600' });
@@ -118,6 +124,7 @@ const applyOptions = Effect.fnUntraced(function* (args: Array<string>, ctx: Exte
     ...(dispatch?.audit && { auditDispatch: dispatch.audit }),
     ...(verify.length && { verify }),
     ...(verifyTimeout !== undefined && { verifyTimeout }),
+    ...(parallel !== undefined && { parallel }),
   };
   return options;
 });

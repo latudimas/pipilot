@@ -9,6 +9,7 @@
 - Apply workers write only inside their unit's scope through `lib/editing.ts`. Git runs only from the controller (`lib/git.ts`), with fixed arguments and no shell. Gates are code, and a unit is committed only after they pass.
 - The only shell commands are the operator's `--verify` commands (`lib/verify.ts`), frozen when apply starts. Workers may run exactly those through `run_checks`, never other commands. The run gate's own results decide, not the worker's claims.
 - The audit model (`prompts/audit.md`) is read-only. It judges each unit before its commit, and the whole change once all units are committed. A failed final check blocks the apply, and the operator fixes it.
+- `--parallel` runs the implement and audit sessions of a wave concurrently, in the shared checkout. Workers only return replies. The controller settles them in plan order, one transaction per wave: gates, journal records, and commits. Verify commands never overlap.
 
 ## Code conventions
 

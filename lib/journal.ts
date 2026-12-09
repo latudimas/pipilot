@@ -84,6 +84,7 @@ export const ApplyState = Schema.Struct({
   verify: Schema.optionalKey(Schema.Array(Schema.String)),
   verifyTimeout: Schema.optionalKey(Count),
   auditDispatch: Schema.optionalKey(StageDispatch),
+  parallel: Schema.optionalKey(Count),
   final: Schema.optionalKey(Schema.Struct({
     status: Schema.Literals(['passed', 'failed']),
     attempts: Count,

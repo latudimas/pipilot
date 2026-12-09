@@ -91,6 +91,26 @@ If the final check fails, the apply is blocked with a report in `apply/final-N.j
 
 A unit whose code already does what it requires can be skipped without a commit. Run `/pipilot apply <run-id>` again to continue after an interruption, a provider error, or a block; committed units never run again. The models for `implement` and `audit` can be set at `start` or on the first `apply`. Choosing a different model for `audit` than for `implement` gives a more independent review. The `--verify` commands and `--verify-timeout` (in seconds, default 600, at most 3600) are given on the first `apply`. All of these are then fixed for the run: a later `apply` with different settings is refused, so run it without flags to continue. Artifacts go to `apply/<unit>/` in the run directory. For each attempt there is the worker's report; the gate results, including each verify command's exit code, duration, output size and digest, and the last 8 KiB of its output; and the audit's verdict and notes.
 
+### Parallel units
+
+```text
+/pipilot apply <run-id> --parallel 3 --verify "npm test"
+```
+
+By default, units run one at a time. With `--parallel <n>` (at most 8, fixed for the run), apply works in waves:
+
+- A wave is up to `n` units whose dependencies are all committed or skipped. Units already in progress come first.
+- The implement sessions of a wave run at the same time, and so do its audit sessions. Each worker writes only inside its own scope. The plan already guarantees that units without a dependency between them have separate scopes.
+- When every session in the wave has finished, PiPilot takes the results one at a time, in plan order. It runs each unit's gates, records the outcome in the journal, and commits the units that pass, one commit per unit. Commits stay in a stable order.
+- If one unit blocks, the units from the same wave that passed are still committed, and the apply then stops.
+
+All units share your checkout. Nothing is copied into separate worktrees. This has consequences:
+
+- **Verify commands see the whole wave.** When they run for one unit, the other units' uncommitted files are in the tree too. A test failure caused by another unit can be blamed on this one. The finding lists the other units' files that were present, so the implementer can tell. Verify commands never run at the same time, including the workers' `run_checks` calls.
+- **`run_checks` can see half-written work.** A worker that calls `run_checks` mid-wave may see another worker's files in progress.
+- **An interruption loses the wave's model replies, not its files.** The wave's results are recorded together, after every session finishes. If you interrupt it, the next apply continues each unit from the files it already wrote.
+- **Parallel runs cost the same.** They make the same number of model calls as sequential runs; they finish sooner only when the plan has independent units.
+
 ### Verify commands
 
 - Give each command as one quoted argument. It runs through your shell from the repository root, with `CI=1` and colors turned off. Use at most 8.
@@ -162,4 +182,4 @@ Neither test uses a paid model. The smoke test needs `pi` on PATH. Live-provider
 
 ## Scope
 
-PiPilot is inspired by [Meta7](https://gist.github.com/r17x/fb5d68381fa4cc4630b42740f72a1225), r17x's design workflow (a reference copy is in [docs/reference/meta7](docs/reference/meta7/)). The staged pipeline, the separate cross-check and review, the plan invariants and write scopes, and the inverted-contract check rules are adapted from it. `apply` follows Meta7's implementation mode: it writes directly to the repository and commits after gates. It runs one unit at a time, and gates mostly in code, with one read-only audit model per unit and one for the whole change instead of Meta7's gate agents. Meta7 assigns a fixed model tier to each wave. PiPilot does not hard-code model tiers, because Pi works with many providers; you set a model per stage instead. [PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, and they use the same model unless you set per-stage models. They are not human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, or formal proof engine in this version. `apply` runs units one at a time. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.
+PiPilot is inspired by [Meta7](https://gist.github.com/r17x/fb5d68381fa4cc4630b42740f72a1225), r17x's design workflow (a reference copy is in [docs/reference/meta7](docs/reference/meta7/)). The staged pipeline, the separate cross-check and review, the plan invariants and write scopes, and the inverted-contract check rules are adapted from it. `apply` follows Meta7's implementation mode: it writes directly to the repository and commits after gates. It runs one unit at a time, and gates mostly in code, with one read-only audit model per unit and one for the whole change instead of Meta7's gate agents. Meta7 assigns a fixed model tier to each wave. PiPilot does not hard-code model tiers, because Pi works with many providers; you set a model per stage instead. [PiPilot proposal (PDF)](docs/pipilot.pdf) is the broader proposal. Research runs sequentially on the supplied snapshot and any explicitly authorized inspection scope; cross-check and review use separate contexts, and they use the same model unless you set per-stage models. They are not human reviewers. SQLite replaces the proposed JSONL journal to give the controller transactions and crash-released writer locks without extra dependencies. No background fan-out, unrestricted checkout scan, or formal proof engine in this version. `apply` runs units one at a time unless you pass `--parallel`. Parallel units share one checkout rather than separate worktrees. See [the bootstrap record](docs/build-notes.md) for the original implementation workflow.
